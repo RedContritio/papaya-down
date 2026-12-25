@@ -335,10 +335,12 @@ type QuickAddResp struct {
 }
 
 type Bookmark struct {
-	ID        string `json:"id"`
-	Query     string `json:"query"`
-	Label     string `json:"label"`
-	Kind      string `json:"kind"`
-	Group     string `json:"group"`
-	CreatedAt int64  `json:"created_at"`
+	ID         string  `json:"id"`
+	Query      string  `json:"query"`
+	Label      string  `json:"label"`
+	Kind       string  `json:"kind"`
+	Group      string  `json:"group"`
+	CreatedAt  int64   `json:"created_at"`
+	Score      float64 `json:"score,omitempty"`
+	LastUsedAt int64   `json:"last_used_at,omitempty"`
 }

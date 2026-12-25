@@ -1152,6 +1152,52 @@ func TestBookmarksLimit(t *testing.T) {
 	requireAppError(t, err, apperr.CodeNotFound)
 }
 
+func TestBookmarksFrecencyOrdering(t *testing.T) {
+	a := newTestApp(t)
+	now := time.Now().UnixMilli()
+	dayMs := int64(24 * time.Hour / time.Millisecond)
+
+	// Seed 3 bookmarks:
+	// - oldFrequent: used heavily 21 days ago (3 half-lives -> decayed to ~1/8)
+	// - steady: used moderately yesterday
+	// - seriesTag: series kind, touched via keyword search
+	a.bookmarks = []Bookmark{
+		{ID: "old", Query: "OldFav", Label: "OldFav", Kind: "cast", Group: "jav", CreatedAt: now - 30*dayMs, Score: 4.0, LastUsedAt: now - 21*dayMs},
+		{ID: "steady", Query: "Steady", Label: "Steady", Kind: "studio", Group: "jav", CreatedAt: now - 10*dayMs, Score: 2.5, LastUsedAt: now - 1*dayMs},
+		{ID: "series", Query: "CAWB", Label: "CAWB", Kind: "series", Group: "jav", CreatedAt: now - 5*dayMs, Score: 1.0, LastUsedAt: now - 5*dayMs},
+	}
+	if err := a.saveBookmarks(a.bookmarks); err != nil {
+		t.Fatal(err)
+	}
+
+	got := a.ListBookmarks()
+	if got[0].ID != "steady" || got[1].ID != "series" || got[2].ID != "old" {
+		t.Fatalf("initial frecency order = [%s %s %s], want [steady series old]", got[0].ID, got[1].ID, got[2].ID)
+	}
+
+	// Searching CAWB in keyword mode matches the series bookmark and boosts its score above steady after 3 uses.
+	for i := 0; i < 3; i++ {
+		if !a.touchBookmarkAt("cawb", "jav", "keyword", now+int64(i)) {
+			t.Fatalf("touchBookmarkAt CAWB (%d) returned false", i)
+		}
+	}
+	got = a.ListBookmarks()
+	if got[0].ID != "series" || got[1].ID != "steady" || got[2].ID != "old" {
+		t.Fatalf("after touching series order = [%s %s %s], want [series steady old]", got[0].ID, got[1].ID, got[2].ID)
+	}
+
+	// Unmatched query does not touch anything.
+	if a.touchBookmarkAt("unknown", "jav", "keyword", now+10) {
+		t.Fatalf("unexpected match for unknown bookmark")
+	}
+
+	// Persisted order and score survive reopen.
+	reopened := New(a.opts).ListBookmarks()
+	if len(reopened) != 3 || reopened[0].ID != "series" || reopened[0].Score < 3.0 {
+		t.Fatalf("reopened bookmarks = %+v", reopened)
+	}
+}
+
 func TestFavorites(t *testing.T) {
 	a := newTestApp(t)
 	if list := a.ListFavorites(); list == nil || len(list) != 0 {
@@ -1208,9 +1254,14 @@ func TestBookmarksKeepDistinctKinds(t *testing.T) {
 		t.Fatalf("studio bookmark = %+v, list = %+v, error = %v", studio, list, err)
 	}
 	updated, list, err := a.AddBookmark(AddBookmarkReq{Query: "real works", Group: "MAIN", Kind: "unknown"})
+	if err != nil || updated.Score <= keyword.Score || updated.LastUsedAt != updated.CreatedAt {
+		t.Fatalf("updated keyword frecency = %+v, prev = %+v, error = %v", updated, keyword, err)
+	}
 	keyword.Label = "real works"
 	keyword.CreatedAt = updated.CreatedAt
-	if err != nil || !reflect.DeepEqual(updated, keyword) || !reflect.DeepEqual(list, []Bookmark{keyword, studio}) {
+	keyword.Score = updated.Score
+	keyword.LastUsedAt = updated.LastUsedAt
+	if !reflect.DeepEqual(updated, keyword) || !reflect.DeepEqual(list, []Bookmark{keyword, studio}) {
 		t.Fatalf("keyword bookmark = %+v, list = %+v, error = %v", updated, list, err)
 	}
 }

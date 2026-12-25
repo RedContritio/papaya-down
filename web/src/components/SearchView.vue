@@ -88,14 +88,14 @@
       <div id="search-history-list" ref="historyListRef" class="history-list"
         :class="{ 'is-collapsed': !historyExpanded, 'is-overflowing': historyOverflow, 'is-at-end': historyAtEnd }"
         v-on="historyHandlers" @click.capture="onHistoryClick">
-        <div v-for="item in visibleHistory" :key="item.id" class="bookmark-chip">
-          <button type="button" class="bookmark-label" :aria-label="t('search.searchItemAria', { query: item.query })"
-            @click="emit('quick-search', item)">
-            <span v-if="item.kind && item.kind !== 'keyword'" class="bookmark-kind" :data-kind="item.kind">{{ kindLabel(item.kind) }}</span>
-            <span>{{ item.query }}</span>
+        <div v-for="entry in historyEntries" :key="entry.item.id" class="bookmark-chip">
+          <button type="button" class="bookmark-label" :aria-label="t('search.searchItemAria', { query: entry.label })"
+            @click="emit('quick-search', entry.searchTarget)">
+            <span v-if="entry.badgeKind" class="bookmark-kind" :data-kind="entry.badgeKind">{{ entry.badgeKind === 'keyword' ? t('search.kind.keywordShort') : kindLabel(entry.badgeKind) }}</span>
+            <span>{{ entry.label }}</span>
           </button>
-          <button type="button" class="bookmark-side" :aria-label="t('search.history.removeAria', { query: item.query })"
-            :disabled="historyPending" @click="emit('remove-history', item.id)">×</button>
+          <button type="button" class="bookmark-side" :aria-label="t('search.history.removeAria', { query: entry.label })"
+            :disabled="historyPending" @click="emit('remove-history', entry.item.id)">×</button>
         </div>
       </div>
     </section>
@@ -177,7 +177,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { t, translateServerMessage } from '../i18n/index.js'
-import { bookmarkableQuery, bookmarkKey, bookmarkKinds, findBookmark, inferBookmarkKind, searchModes } from '../utils/bookmarks'
+import { bookmarkableQuery, bookmarkKey, bookmarkKinds, findBookmark, findHistoryBookmark, inferBookmarkKind, searchModes } from '../utils/bookmarks'
 import { canonicalUrl, formatGroupName } from '../utils/format'
 import { matchesSearchFilter } from '../utils/searchFilters'
 import VideoCard from './VideoCard.vue'
@@ -306,6 +306,23 @@ const visibleHistory = computed(() => {
   if (!active || (props.groupChoices?.length || 0) <= 1) return props.history
   return props.history.filter(item => (item.group || '').trim().toLowerCase() === active)
 })
+const historyEntries = computed(() => visibleHistory.value.map(item => {
+  const matched = findHistoryBookmark(props.bookmarks, item)
+  if (matched) {
+    return {
+      item,
+      label: matched.label || item.query,
+      badgeKind: matched.kind,
+      searchTarget: { query: matched.query, kind: matched.kind, group: matched.group || item.group },
+    }
+  }
+  return {
+    item,
+    label: item.query,
+    badgeKind: item.kind && item.kind !== 'keyword' ? item.kind : '',
+    searchTarget: item,
+  }
+}))
 const currentQuery = computed(() => bookmarkableQuery(searchQ.value.trim() || props.lastQuery))
 const currentBookmark = computed(() => findBookmark(props.bookmarks, currentQuery.value, group.value, searchKind.value))
 const currentBookmarkPending = computed(() => props.pendingBookmarks.has(

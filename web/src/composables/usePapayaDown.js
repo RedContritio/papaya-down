@@ -24,6 +24,7 @@ export function usePapayaDown(authenticated) {
   const favorites = collection('favorites')
   const history = collection('history')
   const historyQuery = { queryKey: ['history'], exact: true }
+  const bookmarksQuery = { queryKey: ['bookmarks'], exact: true }
   const { data: sites } = useQuery({
     queryKey: ['sites'],
     queryFn: ({ signal }) => api.sites({ signal }),
@@ -235,8 +236,14 @@ export function usePapayaDown(authenticated) {
     favorites,
     history,
     invalidateHistory: async () => {
-      await client.cancelQueries(historyQuery)
-      return client.invalidateQueries(historyQuery)
+      await Promise.all([
+        client.cancelQueries(historyQuery),
+        client.cancelQueries(bookmarksQuery),
+      ])
+      return Promise.all([
+        client.invalidateQueries(historyQuery),
+        client.invalidateQueries(bookmarksQuery),
+      ])
     },
     sites,
     taskData,

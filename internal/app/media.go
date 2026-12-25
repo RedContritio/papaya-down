@@ -40,6 +40,7 @@ func (a *App) Search(ctx context.Context, req SearchReq) (SearchResp, error) {
 	req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
 	if req.Page <= 1 && req.Provider == "" && req.Q != "" {
 		a.RecordSearchHistory(req.Q, req.Group, req.Kind)
+		a.TouchBookmarkForSearch(req.Q, req.Group, req.Kind)
 	}
 	req.Group = strings.TrimSpace(req.Group)
 	if req.Q != "" && req.Group == "" {
