@@ -913,6 +913,14 @@ func (s *Server) handleResumeAllTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.ResumeAllTasks()})
 }
 
+func (s *Server) handleRecordTaskPlay(w http.ResponseWriter, r *http.Request) {
+	if err := s.app.RecordTaskPlay(r.PathValue("id")); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleClearDoneTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.ClearDoneTasks()})
 }

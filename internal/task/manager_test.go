@@ -629,6 +629,62 @@ func TestManagerPauseAllAndResumeAll(t *testing.T) {
 	requireTask(t, m, "done1", StatusDone)
 }
 
+func TestManagerRecordPlayFrecencyAndPersist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.json")
+	m := New(nil)
+	if err := m.StartPersister(path); err != nil {
+		t.Fatalf("StartPersister: %v", err)
+	}
+	defer m.Stop()
+
+	m.Add(&Task{ID: "t1", Status: StatusDone, Phase: "done"})
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixMilli()
+	dayMs := int64(24 * time.Hour / time.Millisecond)
+
+	if err := m.recordPlayAt("t1", t0); err != nil {
+		t.Fatalf("recordPlayAt 1: %v", err)
+	}
+	tk, _ := m.Get("t1")
+	if tk.PlayScore != 1.0 || tk.LastPlayed != t0 {
+		t.Fatalf("after 1st play = (%v, %d), want (1.0, %d)", tk.PlayScore, tk.LastPlayed, t0)
+	}
+
+	// Within 10s debounce window does not double-count score.
+	if err := m.recordPlayAt("t1", t0+3000); err != nil {
+		t.Fatalf("recordPlayAt debounce: %v", err)
+	}
+	tk, _ = m.Get("t1")
+	if tk.PlayScore != 1.0 {
+		t.Fatalf("debounced PlayScore = %v, want 1.0", tk.PlayScore)
+	}
+
+	// After 7 days (1 half-life), score decays to 0.5 then +1.0 = 1.5.
+	t7 := t0 + 3000 + 7*dayMs
+	if err := m.recordPlayAt("t1", t7); err != nil {
+		t.Fatalf("recordPlayAt +7d: %v", err)
+	}
+	tk, _ = m.Get("t1")
+	if tk.PlayScore < 1.49 || tk.PlayScore > 1.51 || tk.LastPlayed != t7 {
+		t.Fatalf("after +7d play = (%v, %d), want (~1.5, %d)", tk.PlayScore, tk.LastPlayed, t7)
+	}
+
+	if err := m.SaveNow(); err != nil {
+		t.Fatalf("SaveNow: %v", err)
+	}
+	reloaded := New(nil)
+	if err := reloaded.StartPersister(path); err != nil {
+		t.Fatalf("reload StartPersister: %v", err)
+	}
+	defer reloaded.Stop()
+	got, ok := reloaded.Get("t1")
+	if !ok || got.PlayScore != tk.PlayScore || got.LastPlayed != tk.LastPlayed {
+		t.Fatalf("reloaded task = %+v (ok=%v), want PlayScore=%v LastPlayed=%d", got, ok, tk.PlayScore, tk.LastPlayed)
+	}
+	if err := m.RecordPlay("missing"); err == nil {
+		t.Fatalf("expected error for missing task")
+	}
+}
+
 func TestManagerLoadLegacyCanceledMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tasks.json")
 	raw := `{"version":1,"tasks":[

@@ -658,6 +658,17 @@ func (a *App) PrioritizeTask(id string) error {
 	return nil
 }
 
+// RecordTaskPlay 记录一次任务播放（更新 Frecency 分值并落盘）。
+func (a *App) RecordTaskPlay(id string) error {
+	if a.opts.Tasks == nil {
+		return apperr.New(apperr.CodeInternal, "任务管理器未初始化")
+	}
+	if err := a.opts.Tasks.RecordPlay(id); err != nil {
+		return apperr.Wrap(apperr.CodeNotFound, "任务不存在", err)
+	}
+	return nil
+}
+
 const CodeForbidden apperr.Code = "forbidden"
 
 func (a *App) DeleteTask(id string, deleteFiles bool) error {

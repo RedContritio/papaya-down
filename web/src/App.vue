@@ -213,7 +213,7 @@ const authenticated = ref(false)
 const {
   boot, bookmarks, favorites, history, invalidateHistory, sites, taskData, tasks, creating, createTasks, checkSession,
   retryFailedTasks, pauseAllTasks, resumeAllTasks, batchTasks: batchTasksRequest,
-  cancelTask: cancelTaskRequest, retryTask: retryTaskRequest, prioritizeTask: prioritizeTaskRequest, deleteTask: deleteTaskRequest,
+  cancelTask: cancelTaskRequest, retryTask: retryTaskRequest, prioritizeTask: prioritizeTaskRequest, recordTaskPlay, deleteTask: deleteTaskRequest,
 } = usePapayaDown(authenticated)
 const { addBookmark, deleteBookmark } = useBookmarkMutations()
 const { isPending: retryingFailed, mutateAsync: retryFailed } = retryFailedTasks
@@ -582,6 +582,7 @@ function resumeAll() {
 async function playTask(task) {
   stopAllCardPreviews()
   detailView.value?.pausePreview()
+  if (task?.id) void recordTaskPlay(task.id).catch(() => {})
   if (task?.status === 'done' && task.out && await openMediaFile(task.out)) return
   onlineMedia.value = null
   selectedTask.value = task

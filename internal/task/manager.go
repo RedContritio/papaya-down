@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +18,11 @@ import (
 	"time"
 
 	"github.com/redcontritio/papaya-down/internal/resolve"
+)
+
+const (
+	playHalfLifeMs = float64(7 * 24 * time.Hour / time.Millisecond)
+	playDebounceMs = int64(10 * time.Second / time.Millisecond)
 )
 
 // Status 是任务状态。
@@ -74,6 +80,8 @@ type Task struct {
 	Finished   *time.Time `json:"finished,omitempty"`
 	Priority   int64      `json:"priority,omitempty"`
 	AutoResume bool       `json:"auto_resume"`
+	PlayScore  float64    `json:"play_score,omitempty"`
+	LastPlayed int64      `json:"last_played_at,omitempty"`
 
 	// Media 是 resolve 结果的快照（JSON 原样保存），重启后续传/重试不再重新解析。
 	Media       json.RawMessage `json:"media,omitempty"`
@@ -604,6 +612,40 @@ func (m *Manager) ResumeAll() int {
 		m.Pump()
 	}
 	return count
+}
+
+// RecordPlay 按 7 天半衰期 Frecency 记录一次任务播放，用于已完成分组内自动排序。
+func (m *Manager) RecordPlay(id string) error {
+	return m.recordPlayAt(id, time.Now().UnixMilli())
+}
+
+func (m *Manager) recordPlayAt(id string, nowMs int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tasks[id]
+	if !ok || t.removing {
+		return errors.New("任务不存在")
+	}
+	if t.LastPlayed > 0 && nowMs < t.LastPlayed {
+		nowMs = t.LastPlayed
+	}
+	if t.PlayScore > 0 && t.LastPlayed > 0 && nowMs-t.LastPlayed < playDebounceMs {
+		t.LastPlayed = nowMs
+		m.rev++
+		return nil
+	}
+	decayed := 0.0
+	if t.PlayScore > 0 && !math.IsNaN(t.PlayScore) && !math.IsInf(t.PlayScore, 0) {
+		if t.LastPlayed > 0 && nowMs > t.LastPlayed {
+			decayed = t.PlayScore * math.Exp2(-float64(nowMs-t.LastPlayed)/playHalfLifeMs)
+		} else {
+			decayed = t.PlayScore
+		}
+	}
+	t.PlayScore = decayed + 1.0
+	t.LastPlayed = nowMs
+	m.rev++
+	return nil
 }
 
 // ResumePaused 把因上次中断而暂停且保留 media 快照的任务重新排队并触发调度。

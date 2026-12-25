@@ -1453,6 +1453,12 @@ func TestPrioritizeTaskRoute(t *testing.T) {
 	if p.Status != task.StatusQueued || p.Priority <= q.Priority || q.Priority <= 0 {
 		t.Fatalf("priorities = queued:%+v paused:%+v", q, p)
 	}
+
+	serveRequest(t, handler, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/done/play", nil), http.StatusOK)
+	if tk, ok := mgr.Get("done"); !ok || tk.PlayScore != 1.0 || tk.LastPlayed == 0 {
+		t.Fatalf("played task = %+v, want PlayScore=1.0 & LastPlayed>0", tk)
+	}
+	serveRequest(t, handler, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/missing/play", nil), http.StatusNotFound)
 }
 
 func TestProxySettingsAndProbeRoutes(t *testing.T) {

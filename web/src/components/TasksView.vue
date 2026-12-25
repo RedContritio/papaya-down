@@ -230,6 +230,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { taskCoverUrl } from '../api'
 import { t, useI18n, translateServerMessage } from '../i18n/index.js'
 import { canonicalUrl, coverUrl, fmtBytes, fmtEta, fmtSpeed, hideImg, taskPct, taskTimeGroup } from '../utils/format'
+import { compareDoneByFrecency } from '../utils/taskFrecency'
 
 const { isEn } = useI18n()
 const props = defineProps(['tasks', 'pendingTasks', 'retrying', 'pausingAll', 'resumingAll', 'favoriteUrls', 'pendingFavorites'])
@@ -448,6 +449,9 @@ const groupedSections = computed(() => {
         sections.push(group)
       }
       group.items.push(item)
+    }
+    for (const group of bucketMap.values()) {
+      group.items.sort((a, b) => compareDoneByFrecency(a, b, nowMs, compareTasks))
     }
   }
   return sections

@@ -59,6 +59,7 @@ api.tasks = opts => api('/api/v1/tasks', undefined, opts)
 api.cancelTask = id => api(taskPath(id) + '/cancel', {})
 api.retryTask = id => api(taskPath(id) + '/retry', {})
 api.prioritizeTask = id => api(taskPath(id) + '/prioritize', {})
+api.recordTaskPlay = id => api(taskPath(id) + '/play', {})
 api.deleteTask = (id, { deleteFiles = false } = {}) =>
   api(taskPath(id) + (deleteFiles ? '?delete_files=1' : ''), undefined, { method: 'DELETE' })
 api.retryFailedTasks = () => api('/api/v1/tasks/retry-failed', {})
