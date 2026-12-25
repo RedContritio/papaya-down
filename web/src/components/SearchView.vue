@@ -123,7 +123,7 @@
         </select>
       </div>
       <div v-if="activeSection.error" class="err" role="alert">{{ translateServerMessage(activeSection.error) }}</div>
-      <div v-if="visibleResults.length" class="grid" v-auto-animate>
+      <div v-if="visibleResults.length" :key="`${activeSection.provider}:${activeSection.page}`" class="grid" v-auto-animate>
         <VideoCard v-for="hit in visibleResults" :key="hit.url" :media="hit" :tasks="tasks"
           :favorite="pendingFavorites.get(canonicalUrl(hit.url)) ?? favoriteUrls.has(canonicalUrl(hit.url))"
           :pending="pendingFavorites.has(canonicalUrl(hit.url))"
