@@ -29,6 +29,7 @@ import (
 const cookieName = "papaya_down_token"
 
 type channelCtxKey struct{}
+type baseStrippedCtxKey struct{}
 
 // ChannelGateway 表示通过反向代理或宿主网关 Unix socket 接入。
 // ChannelDirect 表示通过独立 TCP 端口直连接入。
@@ -121,7 +122,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requireAuth bool)
 			http.Redirect(w, r, target, http.StatusMovedPermanently)
 			return
 		case strings.HasPrefix(r.URL.Path, s.base+"/"):
-			clone := r.Clone(r.Context())
+			clone := r.Clone(context.WithValue(r.Context(), baseStrippedCtxKey{}, true))
 			u := *r.URL
 			u.Path = strings.TrimPrefix(r.URL.Path, s.base)
 			clone.URL = &u
@@ -411,7 +412,11 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	// 避免 index.html 内的相对资源路径（./assets/...）解析到子目录下。
 	if path.Ext(name) == "" {
 		if r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/") {
-			target := s.base + strings.TrimRight(r.URL.Path, "/")
+			prefix := ""
+			if stripped, _ := r.Context().Value(baseStrippedCtxKey{}).(bool); stripped {
+				prefix = s.base
+			}
+			target := prefix + strings.TrimRight(r.URL.Path, "/")
 			if r.URL.RawQuery != "" {
 				target += "?" + r.URL.RawQuery
 			}
