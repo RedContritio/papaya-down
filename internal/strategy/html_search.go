@@ -77,8 +77,8 @@ func (h *htmlSearch) SearchPage(ctx context.Context, q search.Query) (search.Pag
 	q.Kind = strings.ToLower(strings.TrimSpace(q.Kind))
 	q.Page = max(1, q.Page)
 	result := search.PageResult{
-		AvailableSorts:   optionKeys(h.site.Search.Sorts),
-		AvailableFilters: filterOptions(h.site.Search.Filters),
+		AvailableSorts:   optionKeys(h.site.Search.Sorts, h.site.Search.SortOrder),
+		AvailableFilters: filterOptions(h.site.Search.Filters, h.site.Search.FilterOrder),
 	}
 	if q.Text == "" {
 		return result, nil
@@ -116,17 +116,38 @@ func (h *htmlSearch) SearchPage(ctx context.Context, q search.Query) (search.Pag
 	return result, lastErr
 }
 
-func filterOptions(options map[string]profile.FilterSpec) []search.FilterOption {
+func orderedKeys[V any](options map[string]V, order []string, include func(V) bool) []string {
 	if len(options) == 0 {
 		return nil
 	}
-	var keys []string
-	for key, spec := range options {
-		if spec.Value != "" || spec.Match != "" {
-			keys = append(keys, key)
+	out := make([]string, 0, len(options))
+	seen := make(map[string]bool, len(options))
+	for _, key := range order {
+		if seen[key] {
+			continue
+		}
+		if value, ok := options[key]; ok && include(value) {
+			seen[key] = true
+			out = append(out, key)
 		}
 	}
-	slices.Sort(keys)
+	var rest []string
+	for key, value := range options {
+		if !seen[key] && include(value) {
+			rest = append(rest, key)
+		}
+	}
+	slices.Sort(rest)
+	return append(out, rest...)
+}
+
+func filterOptions(options map[string]profile.FilterSpec, order []string) []search.FilterOption {
+	keys := orderedKeys(options, order, func(spec profile.FilterSpec) bool {
+		return spec.Value != "" || spec.Match != ""
+	})
+	if len(keys) == 0 {
+		return nil
+	}
 	out := make([]search.FilterOption, 0, len(keys))
 	for _, key := range keys {
 		spec := options[key]
@@ -143,15 +164,10 @@ func (h *htmlSearch) pathForKind(kind string) string {
 	return h.site.Search.Paths[kind]
 }
 
-func optionKeys(options map[string]string) []string {
-	var keys []string
-	for key, value := range options {
-		if value != "" {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	return keys
+func optionKeys(options map[string]string, order []string) []string {
+	return orderedKeys(options, order, func(value string) bool {
+		return value != ""
+	})
 }
 
 func (h *htmlSearch) bases() []string {

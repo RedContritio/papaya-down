@@ -2,6 +2,13 @@
 
 本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.0.1] - 2026-12-26
+
+### Fixed
+
+- **反向代理与宿主网关 CSRF 兼容**：遵循 W3C Fetch Metadata / Go `net/http.CrossOriginProtection` 语义，浏览器携带 `Sec-Fetch-Site: same-origin`（或 `none`）时不再因反代剥离端口（如 Nginx `proxy_set_header Host $host`、fnOS 桌面网关）或改写 `Host` 头而误报 `403 拒绝跨站请求`，同时保留 `Origin: null`、`cross-site`/`same-site` 及表单 `Content-Type` 拦截；旧版无 `Sec-Fetch-Site` 浏览器在宿主网关通道下同样兼容无端口 `Host` 同主机名匹配。
+- **搜索排序与筛选展示顺序**：解析站点包 YAML 时保留 `search.sorts` 与 `search.filters` 的声明顺序，修复搜索页排序下拉框与筛选标签按英文字母排序导致展示乱序的问题。
+
 ## [1.0.0] - 2026-12-26
 
 首个面向公开分发的正式版本，完成零内置站点插件架构、声明式多流解析、多任务 HLS 下载与媒体库 sidecar 整理闭环。

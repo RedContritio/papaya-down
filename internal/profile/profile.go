@@ -87,11 +87,56 @@ type SearchSpec struct {
 	QueryParam  string                `yaml:"query_param,omitempty" json:"query_param,omitempty"`
 	SortParam   string                `yaml:"sort_param,omitempty" json:"sort_param,omitempty"`
 	Sorts       map[string]string     `yaml:"sorts,omitempty" json:"sorts,omitempty"`
+	SortOrder   []string              `yaml:"-" json:"sort_order,omitempty"`
 	FilterParam string                `yaml:"filter_param,omitempty" json:"filter_param,omitempty"`
 	Filters     map[string]FilterSpec `yaml:"filters,omitempty" json:"filters,omitempty"`
+	FilterOrder []string              `yaml:"-" json:"filter_order,omitempty"`
 	Languages   []string              `yaml:"languages,omitempty" json:"languages,omitempty"`
 	PageMarker  string                `yaml:"page_marker,omitempty" json:"page_marker,omitempty"`
 	Card        Card                  `yaml:"card,omitempty" json:"card,omitempty"`
+}
+
+// UnmarshalYAML 在解析 SearchSpec 时保留 sorts 与 filters 在 YAML 中的声明顺序。
+func (s *SearchSpec) UnmarshalYAML(value *yaml.Node) error {
+	type rawSearchSpec SearchSpec
+	var raw rawSearchSpec
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*s = SearchSpec(raw)
+	if value.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(value.Content); i += 2 {
+			switch value.Content[i].Value {
+			case "sorts":
+				s.SortOrder = yamlMappingKeys(value.Content[i+1])
+			case "filters":
+				s.FilterOrder = yamlMappingKeys(value.Content[i+1])
+			}
+		}
+	}
+	return nil
+}
+
+func yamlMappingKeys(node *yaml.Node) []string {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.AliasNode && node.Alias != nil {
+		node = node.Alias
+	}
+	if node.Kind != yaml.MappingNode || len(node.Content) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(node.Content)/2)
+	seen := make(map[string]bool, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := node.Content[i].Value
+		if k != "" && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 // Assets 是解析器用到的封面/缩略图/试看片模板。

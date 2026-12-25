@@ -169,25 +169,6 @@ func checkCSRF(r *http.Request) error {
 	if isSafeMethod(r.Method) || !strings.HasPrefix(r.URL.Path, "/api/") {
 		return nil
 	}
-	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-	}
-	if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
-		if strings.EqualFold(rawOrigin, "null") {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-		originURL, err := url.Parse(rawOrigin)
-		if err != nil || originURL.Host == "" || originURL.User != nil ||
-			originURL.Path != "" || originURL.RawQuery != "" || originURL.Fragment != "" ||
-			(originURL.Scheme != "http" && originURL.Scheme != "https") {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-		if !sameOriginHost(originURL, r.Host) {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-	}
 	if rawCT := strings.TrimSpace(r.Header.Get("Content-Type")); rawCT != "" {
 		mediaType, _, err := mime.ParseMediaType(rawCT)
 		if err != nil {
@@ -206,10 +187,38 @@ func checkCSRF(r *http.Request) error {
 			return apperr.New(app.CodeForbidden, "不支持的请求内容类型")
 		}
 	}
+
+	var originURL *url.URL
+	if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+		if strings.EqualFold(rawOrigin, "null") {
+			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+		}
+		u, err := url.Parse(rawOrigin)
+		if err != nil || u.Host == "" || u.User != nil ||
+			u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+			(u.Scheme != "http" && u.Scheme != "https") {
+			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+		}
+		originURL = u
+	}
+
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		// 遵循 Fetch Metadata / Go net/http.CrossOriginProtection 语义：
+		// Sec-Fetch-Site 由浏览器在发往反代前生成且网页不可伪造，same-origin / none
+		// 即可确认同源，避免反代剥离端口（如 nginx proxy_set_header Host $host）或改写 Host 误拒。
+		if strings.EqualFold(sfs, "same-origin") || strings.EqualFold(sfs, "none") {
+			return nil
+		}
+		return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+	}
+
+	if originURL != nil && !sameOriginHost(originURL, r.Host, channelFromContext(r.Context()) == ChannelGateway) {
+		return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+	}
 	return nil
 }
 
-func sameOriginHost(originURL *url.URL, reqHost string) bool {
+func sameOriginHost(originURL *url.URL, reqHost string, allowPortlessReqHost bool) bool {
 	oh, op, ok := canonicalHostPort(originURL.Host, originURL.Scheme)
 	if !ok {
 		return false
@@ -218,7 +227,13 @@ func sameOriginHost(originURL *url.URL, reqHost string) bool {
 	if !ok {
 		return false
 	}
-	return oh == rh && op == rp
+	if oh != rh {
+		return false
+	}
+	if op == rp {
+		return true
+	}
+	return allowPortlessReqHost && rp == ""
 }
 
 func canonicalHostPort(raw, scheme string) (string, string, bool) {

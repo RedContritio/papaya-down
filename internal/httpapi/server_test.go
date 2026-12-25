@@ -618,6 +618,59 @@ func TestCSRFProtection(t *testing.T) {
 		serveRequest(t, handler, req2, http.StatusOK)
 	})
 
+	t.Run("same-origin behind reverse proxy stripping port or rewriting host succeeds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			host   string
+			origin string
+		}{
+			{name: "nginx strips port", host: "192.168.31.8", origin: "http://192.168.31.8:5666"},
+			{name: "gateway rewrites host", host: "localhost", origin: "https://nas.example:62949"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"proxy"}`))
+				req.Host = tc.host
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				req.Header.Set("Origin", tc.origin)
+				serveRequest(t, handler, req, http.StatusOK)
+			})
+		}
+	})
+
+	t.Run("null Origin still rejected with same-origin Sec-Fetch-Site", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"sandbox"}`))
+		req.Host = "127.0.0.1:7272"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "null")
+		checkForbidden(t, req)
+	})
+
+	t.Run("legacy browser without Sec-Fetch-Site handles gateway portless host", func(t *testing.T) {
+		// Gateway channel: proxy_set_header Host $host strips port while hostname still matches.
+		gwReq := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"legacy-gw"}`))
+		gwReq.Host = "192.168.31.8"
+		gwReq.Header.Set("Content-Type", "application/json")
+		gwReq.Header.Set("Origin", "http://192.168.31.8:5666")
+		serveRequest(t, handler, gwReq, http.StatusOK)
+
+		// Gateway channel still rejects cross-host Origin.
+		gwCross := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"legacy-gw-evil"}`))
+		gwCross.Host = "192.168.31.8"
+		gwCross.Header.Set("Content-Type", "application/json")
+		gwCross.Header.Set("Origin", "http://evil.example:5666")
+		checkForbidden(t, gwCross)
+
+		// Direct channel requires exact host+port match when Sec-Fetch-Site is absent.
+		directHandler := srv.Handler(true)
+		directMismatch := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"legacy-direct"}`))
+		directMismatch.Host = "192.168.31.8"
+		directMismatch.Header.Set("Content-Type", "application/json")
+		directMismatch.Header.Set("Origin", "http://192.168.31.8:8080")
+		serveRequest(t, directHandler, directMismatch, http.StatusForbidden)
+	})
+
 	t.Run("non-browser request succeeds", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"cli"}`))
 		req.Header.Set("Content-Type", "application/json")

@@ -742,3 +742,60 @@ func TestHTMLSearchCastSortFilterAndRedirect(t *testing.T) {
 		}
 	}
 }
+
+func TestHTMLSearchPreservesYAMLSortAndFilterOrder(t *testing.T) {
+	cat, err := profile.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	site, err := profile.ParseSite([]byte(`id: demo
+name: Demo
+group: video
+search:
+  strategy: html
+  base: https://demo.test
+  path: "/search/{query}"
+  sorts:
+    released_at: released_at
+    published_at: published_at
+    today_views: today_views
+    weekly_views: weekly_views
+    monthly_views: monthly_views
+    views: views
+    saved: saved
+  filters:
+    uncensored:
+      label: 无码
+      value: uncensored-leak
+    subtitled:
+      label: 中字
+      value: chinese-subtitle
+  card:
+    split: "<article>"
+    link: 'href="([^"]+)"'
+    title: '<h2>(.*?)</h2>'
+resolve:
+  strategy: page
+`))
+	if err != nil {
+		t.Fatalf("ParseSite: %v", err)
+	}
+	s := newHTMLSearch(site, fakeFetch{pages: map[string]string{
+		"https://demo.test/search/test": `<article><a href="/demo-1"><h2>Item</h2></a></article>`,
+	}}, cat, false)
+	result, err := s.SearchPage(t.Context(), search.Query{Text: "test"})
+	if err != nil {
+		t.Fatalf("SearchPage: %v", err)
+	}
+	wantSorts := "released_at,published_at,today_views,weekly_views,monthly_views,views,saved"
+	if got := strings.Join(result.AvailableSorts, ","); got != wantSorts {
+		t.Fatalf("AvailableSorts = %q, want %q", got, wantSorts)
+	}
+	var gotFilters []string
+	for _, f := range result.AvailableFilters {
+		gotFilters = append(gotFilters, f.ID)
+	}
+	if got := strings.Join(gotFilters, ","); got != "uncensored,subtitled" {
+		t.Fatalf("AvailableFilters = %q, want %q", got, "uncensored,subtitled")
+	}
+}
