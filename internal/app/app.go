@@ -325,6 +325,9 @@ func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (Bootstra
 	if patch.Media != nil {
 		next.Media = *patch.Media
 	}
+	if patch.Search != nil {
+		next.Search = *patch.Search
+	}
 	if patch.Groups != nil {
 		next.Groups = append([]config.Group(nil), (*patch.Groups)...)
 	}

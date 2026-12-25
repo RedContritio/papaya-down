@@ -37,6 +37,8 @@ media:
   nfo: true
   transcode: "off"      # off | hevc_qsv | h264_qsv | hevc_sw | h264_sw
   keep_parts: false
+search:
+  prefetch_pages: 1     # 0..3，按当前页码前后各预取的页数（0 = 关闭）
 resolve:
   streams:
     match: []           # 空 = 使用内置默认 5 条 m3u8 规则
@@ -85,6 +87,7 @@ backup:
 | `media` | `layout` | `string` | `"flat"` | 目录布局：`flat` \| `emby_code` \| `emby_cast`。 |
 | `media` | `remux` / `metadata` / `nfo` / `keep_parts` | `bool` | `true` / `true` / `true` / `false` | 是否封装 MP4（faststart）、写封面与 `metadata.json`、写标准 `.nfo`、保留分片临时目录。 |
 | `media` | `transcode` | `string` | `"off"` | 视频编码档位：`off` \| `hevc_qsv` \| `h264_qsv` \| `hevc_sw` \| `h264_sw`（音频一律 copy）。 |
+| `search` | `prefetch_pages` | `int` | `1` | 搜索翻页前后各预取的页数，收敛到 `0..3`；`0` 表示关闭预取。 |
 | `resolve` | `streams` | `StreamPolicy` | 见上 | 全局默认流策略；严格校验拒绝未知字段与 `null`，详见 [规则字段参考](site-reference.md)。 |
 | 顶层 | `groups` | `[]Group` | `[]` | 分组顺序与展示名，每项含 `id`、`name`。 |
 | 顶层 | `sites` | `map[string]SiteOverride` | `{}` | 按站点 ID 设置 `enabled` 和 `priority`。默认启用，优先级 50，数值越小越靠前。 |

@@ -2,7 +2,11 @@
 
 本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [1.0.1] - 2026-12-26
+## [Unreleased]
+
+### Added
+
+- **搜索翻页邻页预取**：根据当前搜索页码自动在后台串行预取前后邻页并复用内存缓存（点击正在预取中的页码时直接复用在途请求避免重复请求），默认前后各预取 1 页；在「设置 → 高级选项」新增 `search.prefetch_pages`（范围 `0–3`，`0` 为关闭）。
 
 ### Fixed
 

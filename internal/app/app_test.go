@@ -317,26 +317,36 @@ func TestUpdateSettingsPersistsAndClearsPageCache(t *testing.T) {
 	download.OutDir = filepath.Join(a.StateDir(), "downloads")
 	download.MaxTasks = 3
 	cache := config.Cache{PageTTLMinutes: 0, CoverTTLMinutes: 15}
+	searchCfg := config.Search{PrefetchPages: 3}
 	selftestMinutes, resume := 23, true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	view, err := a.UpdateSettings(ctx, SettingsPatch{
-		Download: &download, Cache: &cache, SelftestMinutes: &selftestMinutes, ResumeOnStart: &resume,
+		Download: &download, Search: &searchCfg, Cache: &cache, SelftestMinutes: &selftestMinutes, ResumeOnStart: &resume,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Settings == nil || view.Settings.Server.Token != "" || a.MaxTasks() != 3 || a.OutDirAbs() != download.OutDir {
+	if view.Settings == nil || view.Settings.Server.Token != "" || a.MaxTasks() != 3 || a.OutDirAbs() != download.OutDir || view.Settings.Search.PrefetchPages != 3 {
 		t.Fatalf("unexpected runtime settings: %+v", view.Settings)
 	}
 	saved, err := config.Load(a.opts.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.Download != download || saved.Cache != cache || saved.SelftestMinutes != selftestMinutes ||
+	if saved.Download != download || saved.Search != searchCfg || saved.Cache != cache || saved.SelftestMinutes != selftestMinutes ||
 		saved.ResumeOnStart != resume || saved.Server.Token != "test-token" {
 		t.Fatalf("unexpected persisted settings: %+v", saved)
+	}
+	// Verify disabling prefetch (0) and clamping (>3) persist cleanly.
+	zeroPrefetch := config.Search{PrefetchPages: 0}
+	if view, err = a.UpdateSettings(ctx, SettingsPatch{Search: &zeroPrefetch}); err != nil || view.Settings.Search.PrefetchPages != 0 {
+		t.Fatalf("UpdateSettings prefetch=0: view=%+v err=%v", view.Settings, err)
+	}
+	highPrefetch := config.Search{PrefetchPages: 9}
+	if view, err = a.UpdateSettings(ctx, SettingsPatch{Search: &highPrefetch}); err != nil || view.Settings.Search.PrefetchPages != config.MaxSearchPrefetchPages {
+		t.Fatalf("UpdateSettings prefetch=9: view=%+v err=%v", view.Settings, err)
 	}
 	if _, ok := a.pages.Get("page"); ok {
 		t.Fatal("disabling page caching retained an existing entry")

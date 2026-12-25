@@ -133,6 +133,10 @@
 
       <van-collapse v-model="expandedPanels" class="settings-extras" :border="false">
         <van-collapse-item name="advanced" :title="t('settings.sectionAdvanced')">
+          <div class="row">
+            <label for="search-prefetch-pages">{{ t('settings.prefetchPages') }}</label>
+            <input id="search-prefetch-pages" v-model.number="form.search.prefetch_pages" type="number" min="0" max="3" step="1" @blur="flushAutoSave" />
+          </div>
           <div class="row"><label>{{ t('settings.nfo') }}</label><van-switch v-model="form.media.nfo" size="20" :aria-label="t('settings.nfo')" /></div>
           <div class="row"><label>{{ t('settings.remux') }}</label><van-switch v-model="form.media.remux" size="20" :aria-label="t('settings.remux')" /></div>
           <div class="row">
@@ -250,7 +254,7 @@ const props = defineProps(['active', 'boot', 'hostMode', 'toastError'])
 const emit = defineEmits(['ffmpeg-help'])
 const languageOptions = { 'zh-Hans': '简体中文', 'zh-Hant': '繁體中文', ja: '日本語', en: 'English' }
 const defaultLanguages = Object.keys(languageOptions)
-const form = ref({ download: {}, media: {}, languages: [...defaultLanguages] })
+const form = ref({ download: {}, media: {}, search: { prefetch_pages: 1 }, languages: [...defaultLanguages] })
 const searchLanguage = computed({
   get: () => form.value.languages.find(id => defaultLanguages.includes(id)) ?? defaultLanguages[0],
   set: id => { form.value.languages = [id, ...defaultLanguages.filter(language => language !== id)] },
@@ -350,6 +354,7 @@ function settingsDraft(settings) {
     download: { speed_limit_kb: 0, min_free_gb: 0, proxy: '', allow_delete_files: false, ...settings.download },
     languages: [...(settings.languages?.length ? settings.languages : defaultLanguages)],
     media: { layout: 'flat', ...settings.media },
+    search: { prefetch_pages: 1, ...settings.search },
   }
 }
 
@@ -365,7 +370,8 @@ function settingsSnapshot(settings) {
 
 function typedFieldsSnapshot(settings) {
   const d = settings?.download || {}
-  return JSON.stringify([d.outdir ?? '', d.proxy ?? '', d.max_tasks ?? '', d.jobs ?? '', d.speed_limit_kb ?? '', d.min_free_gb ?? ''])
+  const s = settings?.search || {}
+  return JSON.stringify([d.outdir ?? '', d.proxy ?? '', d.max_tasks ?? '', d.jobs ?? '', d.speed_limit_kb ?? '', d.min_free_gb ?? '', s.prefetch_pages ?? ''])
 }
 
 watch(savedSnapshot, (snapshot, previous) => {
@@ -604,6 +610,9 @@ function validateSettings() {
   if (!Number.isFinite(speedLimit) || speedLimit < 0) return 'settings.errSpeedLimit'
   const minFree = Number(d.min_free_gb)
   if (!Number.isInteger(minFree) || minFree < 0) return 'settings.errMinFree'
+  const rawPrefetch = form.value.search?.prefetch_pages
+  const prefetchPages = rawPrefetch === '' || rawPrefetch === null || rawPrefetch === undefined ? NaN : Number(rawPrefetch)
+  if (!Number.isInteger(prefetchPages) || prefetchPages < 0 || prefetchPages > 3) return 'settings.errPrefetchPages'
   const proxy = String(d.proxy || '').trim()
   if (proxy) {
     try {
@@ -669,12 +678,16 @@ async function flushAutoSave() {
         speed_limit_kb: submitted.download.speed_limit_kb || 0,
         min_free_gb: Number(submitted.download.min_free_gb),
       }
-      const { settings } = await save({ ...submitted, download })
+      const search = {
+        ...submitted.search,
+        prefetch_pages: Number(submitted.search.prefetch_pages),
+      }
+      const { settings } = await save({ ...submitted, download, search })
       if (gen !== saveGen || restoringBackup.value) return
       if (form.value.languages === submittedLanguages) form.value.languages = settingsDraft(settings).languages
-      for (const section of ['download', 'media']) {
+      for (const section of ['download', 'media', 'search']) {
         const draft = form.value[section]
-        for (const [field, value] of Object.entries(settings[section])) {
+        for (const [field, value] of Object.entries(settings[section] || {})) {
           if (draft[field] === submitted[section][field]) draft[field] = value
         }
       }

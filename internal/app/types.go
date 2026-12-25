@@ -99,6 +99,7 @@ type BootstrapView struct {
 type SettingsPatch struct {
 	Download        *config.Download                `json:"download"`
 	Media           *config.Media                   `json:"media"`
+	Search          *config.Search                  `json:"search"`
 	Groups          *[]config.Group                 `json:"groups"`
 	Sites           *map[string]config.SiteOverride `json:"sites"`
 	Languages       *[]string                       `json:"languages"`

@@ -201,6 +201,7 @@ const emit = defineEmits(['batch', 'search', 'sites', 'detail', 'page-change', '
 const searchQ = defineModel('query', { type: String })
 const group = defineModel('group', { type: String })
 const searchKind = defineModel('searchKind', { type: String })
+const activeProvider = defineModel('activeProvider', { type: String, default: '' })
 const showSearchModes = ref(false)
 const availableModes = computed(() => {
   const sites = (props.boot?.sites || []).filter(s => s.enabled && (!group.value || s.group === group.value))
@@ -229,7 +230,6 @@ const historyListRef = ref(null)
 const searchInput = ref(null)
 const bookmarkTrigger = ref(null)
 const choosingKind = ref(false)
-const activeProvider = ref('')
 const resultsArea = ref(null)
 const jumpPage = ref('')
 const activeSection = computed(() => props.sections.find(section => section.provider === activeProvider.value) ??

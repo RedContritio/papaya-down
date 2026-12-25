@@ -54,6 +54,7 @@
       </Transition>
 
       <SearchView ref="searchView" v-show="tab === 'search'" :active="tab === 'search'" v-model:query="searchQ" v-model:group="group" v-model:search-kind="searchKind"
+        v-model:active-provider="activeSearchProvider"
         :boot="boot" :group-choices="groupChoices" :searching="searching || creating || detailLoading" :sections="sections" :tasks="tasks"
         :pending-pages="pendingSearchPages" :sort="searchSort" :filter="searchFilter" :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :last-query="lastSearchQ"
         :favorite-urls="favoriteUrls" :pending-favorites="pendingFavorites" :history="history" :history-pending="historyPending"
@@ -338,7 +339,7 @@ searchApi = useSearch({
   toastError,
 })
 const {
-  searchQ, searchKind, group, searching, sections, pendingSearchPages, searchView, searchSort, searchFilter, lastSearchQ,
+  searchQ, searchKind, group, searching, sections, activeSearchProvider, pendingSearchPages, searchView, searchSort, searchFilter, lastSearchQ,
   getLastSearchGroup, startSearch, changeSearchSort, changeSearchFilter, changeSearchPage, resetSearch, quickSearch,
 } = searchApi
 

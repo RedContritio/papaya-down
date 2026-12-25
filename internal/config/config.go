@@ -146,12 +146,24 @@ type Backup struct {
 	MaxEntries int `yaml:"max_entries" json:"max_entries"`
 }
 
+// DefaultSearchPrefetchPages 是搜索翻页默认前后各预取的页数。
+const (
+	DefaultSearchPrefetchPages = 1
+	MaxSearchPrefetchPages     = 3
+)
+
+// Search 是搜索交互相关配置。
+type Search struct {
+	PrefetchPages int `yaml:"prefetch_pages" json:"prefetch_pages"`
+}
+
 // Config 是 config.yaml 的完整模型。
 type Config struct {
 	Version         int                     `yaml:"version" json:"version"`
 	Server          Server                  `yaml:"server" json:"server"`
 	Download        Download                `yaml:"download" json:"download"`
 	Media           Media                   `yaml:"media" json:"media"`
+	Search          Search                  `yaml:"search" json:"search"`
 	Resolve         ResolveConfig           `yaml:"resolve" json:"resolve"`
 	Groups          []Group                 `yaml:"groups" json:"groups"`
 	Sites           map[string]SiteOverride `yaml:"sites" json:"sites"`
@@ -190,6 +202,9 @@ func Default() *Config {
 			Metadata:  true,
 			NFO:       true,
 			Transcode: "off",
+		},
+		Search: Search{
+			PrefetchPages: DefaultSearchPrefetchPages,
 		},
 		Resolve: ResolveConfig{
 			Streams: profile.DefaultStreamPolicy(),
@@ -336,6 +351,7 @@ func (c *Config) Normalize() {
 	if !contains(Transcodes, c.Media.Transcode) {
 		c.Media.Transcode = "off"
 	}
+	c.Search.PrefetchPages = clamp(c.Search.PrefetchPages, 0, MaxSearchPrefetchPages)
 	c.Groups = normalizeGroups(c.Groups)
 	c.Sites = normalizeSiteOverrides(c.Sites)
 	c.Cache.Dir = strings.TrimSpace(c.Cache.Dir)

@@ -39,6 +39,7 @@ export default {
     'settings.copyUrl': '复制地址',
 
     'settings.sectionAdvanced': '高级选项',
+    'settings.prefetchPages': '搜索预取页数',
     'settings.nfo': '生成 NFO',
     'settings.remux': '封装 MP4',
     'settings.backup': '配置备份',
@@ -99,6 +100,7 @@ export default {
     'settings.errJobs': '并发线程须为 1–64',
     'settings.errSpeedLimit': '下载限速须为非负数',
     'settings.errMinFree': '保留空间须为非负整数',
+    'settings.errPrefetchPages': '搜索预取页数须为 0–3',
     'settings.errProxyFormat': '代理地址格式不对',
     'settings.proxyOk': '代理可用',
     'settings.proxyOkMs': '代理可用（{ms} ms）',
@@ -173,6 +175,7 @@ export default {
     'settings.copyUrl': 'Copy URL',
 
     'settings.sectionAdvanced': 'Advanced',
+    'settings.prefetchPages': 'Search Prefetch Pages',
     'settings.nfo': 'Generate NFO',
     'settings.remux': 'Remux MP4',
     'settings.backup': 'Config Backup',
@@ -233,6 +236,7 @@ export default {
     'settings.errJobs': 'Threads must be 1–64',
     'settings.errSpeedLimit': 'Speed limit must be ≥ 0',
     'settings.errMinFree': 'Min free must be an integer ≥ 0',
+    'settings.errPrefetchPages': 'Search prefetch pages must be 0–3',
     'settings.errProxyFormat': 'Invalid proxy URL',
     'settings.proxyOk': 'Proxy OK',
     'settings.proxyOkMs': 'Proxy OK ({ms} ms)',
