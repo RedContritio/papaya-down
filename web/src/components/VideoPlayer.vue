@@ -1,32 +1,34 @@
 <template>
-  <van-popup :show="show" position="right" class="player-popup"
-    :style="{ width: '100%', height: '100%' }" @update:show="!$event && close()">
-    <div class="player-page" @pointermove="onPlayerActivity">
-      <div v-if="show && !terminalStatus" ref="containerEl" class="player-art" />
-      <div v-if="!terminalStatus" class="player-topbar" :class="{ 'is-hidden': !topbarVisible }"
-        @pointerenter="setTopbarHover(true)" @pointerleave="setTopbarHover(false)">
-        <button class="player-close" type="button" :title="t('player.close')" :aria-label="t('player.close')" @click="close">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-            <path d="M15 18l-6-6 6-6" />
-          </svg>
-        </button>
-        <span class="player-title">{{ displayTitle }}</span>
-      </div>
-      <div v-if="terminalStatus" class="media-feedback terminal" role="status">
-        <strong>{{ terminalStatus }}</strong>
-        <span v-if="task.error">{{ translateServerMessage(task.error) }}</span>
-        <span v-if="task.message && task.message !== task.error">{{ translateServerMessage(task.message) }}</span>
-        <van-button size="small" @click="close">{{ t('player.close') }}</van-button>
-      </div>
-      <div v-else-if="failed" class="media-feedback" role="alert">
-        <span>{{ t('player.loadFailed') }}</span>
-        <van-button size="small" @click="retry">{{ t('player.retry') }}</van-button>
-      </div>
-      <div v-else-if="loading" class="media-feedback buffering" role="status">
-        <van-loading size="18" /> {{ t('player.loading') }}
+  <transition name="player-slide">
+    <div v-if="show" class="player-shell" :class="{ 'is-web-fullscreen': webFullscreen }"
+      role="dialog" aria-modal="false" :aria-label="displayTitle">
+      <div class="player-page" @pointermove="onPlayerActivity">
+        <div v-if="!terminalStatus" ref="containerEl" class="player-art" />
+        <div v-if="!terminalStatus" class="player-topbar" :class="{ 'is-hidden': !topbarVisible }"
+          @pointerenter="setTopbarHover(true)" @pointerleave="setTopbarHover(false)">
+          <button class="player-close" type="button" :title="t('player.close')" :aria-label="t('player.close')" @click="close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
+          <span class="player-title">{{ displayTitle }}</span>
+        </div>
+        <div v-if="terminalStatus" class="media-feedback terminal" role="status">
+          <strong>{{ terminalStatus }}</strong>
+          <span v-if="task.error">{{ translateServerMessage(task.error) }}</span>
+          <span v-if="task.message && task.message !== task.error">{{ translateServerMessage(task.message) }}</span>
+          <van-button size="small" @click="close">{{ t('player.close') }}</van-button>
+        </div>
+        <div v-else-if="failed" class="media-feedback" role="alert">
+          <span>{{ t('player.loadFailed') }}</span>
+          <van-button size="small" @click="retry">{{ t('player.retry') }}</van-button>
+        </div>
+        <div v-else-if="loading" class="media-feedback buffering" role="status">
+          <van-loading size="18" /> {{ t('player.loading') }}
+        </div>
       </div>
     </div>
-  </van-popup>
+  </transition>
 </template>
 
 <script setup>
@@ -57,6 +59,7 @@ const containerEl = ref(null)
 const loading = ref(false)
 const failed = ref(false)
 const controlsVisible = ref(true)
+const webFullscreen = ref(false)
 let session = null
 
 const isRawTS = task => /\.ts$/i.test(task?.out || '')
@@ -171,6 +174,7 @@ function setupMediaSession(current) {
 function release() {
   const current = session
   session = null
+  webFullscreen.value = false
   if (!current) return
   persistProgress(current, true)
   clearHideTimer(current)
@@ -436,6 +440,9 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     current.cleanupTouch = bindTouchGestures(current, art)
     setupMediaSession(current)
 
+    art.on('fullscreenWeb', state => {
+      if (isActive(current)) webFullscreen.value = Boolean(state)
+    })
     art.on('control', state => {
       if (!isActive(current)) return
       controlsVisible.value = Boolean(state)
@@ -641,12 +648,21 @@ watch([() => props.show, containerEl, () => props.task?.id, source],
   }, { flush: 'post' })
 
 function onKeydown(event) {
-  if (!props.show || event.defaultPrevented) return
-  if (event.target?.matches?.('input, textarea, select')) return
-  if (event.key === 'Escape' && !event.repeat && !document.fullscreenElement) {
+  if (!props.show) return
+  if (event.key === 'Escape') {
+    if (event.repeat) return
+    if (document.fullscreenElement) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    if (session?.art?.fullscreenWeb) {
+      session.art.fullscreenWeb = false
+      return
+    }
     close()
     return
   }
+  if (event.defaultPrevented) return
+  if (event.target?.matches?.('input, textarea, select')) return
   if (!session?.art) return
   if (event.shiftKey && event.key === 'ArrowLeft') {
     event.preventDefault()
@@ -665,8 +681,11 @@ function onKeydown(event) {
 
 watch(() => props.show, (show, _, onCleanup) => {
   if (!show) return
-  window.addEventListener('keydown', onKeydown)
-  onCleanup(() => window.removeEventListener('keydown', onKeydown))
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur()
+  }
+  window.addEventListener('keydown', onKeydown, true)
+  onCleanup(() => window.removeEventListener('keydown', onKeydown, true))
 }, { immediate: true })
 
 onBeforeUnmount(release)

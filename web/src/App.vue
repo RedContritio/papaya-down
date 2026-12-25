@@ -1,5 +1,5 @@
 <template>
-  <div class="app">
+  <div class="app" :class="{ 'has-player': playerOpen }">
     <nav class="rail" :aria-label="t('nav.main')">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
@@ -21,7 +21,7 @@
         {{ t('app.name') }}
       </div>
       <button v-for="item in tabs" :key="item.id" class="nav-item" :class="{ active: tab === item.id }"
-        :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">
+        :aria-current="tab === item.id ? 'page' : undefined" @click="selectTab(item.id)">
         <svg class="nav-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
           stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
           <path :d="item.icon" />
@@ -593,6 +593,12 @@ function playOnline(media) {
   selectedTask.value = null
   onlineMedia.value = media
 }
+function selectTab(id) {
+  if (playerOpen.value) closePlayer()
+  if (detailOpen.value) detailOpen.value = false
+  tab.value = id
+}
+
 function closePlayer() {
   selectedTask.value = null
   onlineMedia.value = null

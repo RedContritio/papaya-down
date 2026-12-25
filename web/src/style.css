@@ -674,7 +674,17 @@ button { font: inherit; }
 .skeleton-line.w40 { width: 40%; }
 @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
 .loading-hint { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 13px; margin-top: 6px; }
-.player-popup { background: #000 !important; }
+.app.has-player .rail { z-index: 85; }
+.player-shell {
+  position: fixed; top: 0; right: 0; bottom: 0; left: 216px; z-index: 80;
+  background: #000; overflow: hidden;
+}
+.player-shell.is-web-fullscreen { left: 0; z-index: 9999; }
+@media (max-width: 900px) {
+  .player-shell { left: 0; }
+}
+.player-slide-enter-active, .player-slide-leave-active { transition: opacity .16s ease, transform .18s ease; }
+.player-slide-enter-from, .player-slide-leave-to { opacity: 0; transform: translateX(18px); }
 .player-page { width: 100%; height: 100%; padding-bottom: env(safe-area-inset-bottom); background: #000; position: relative; display: flex; align-items: center; justify-content: center; }
 .player-art { width: 100%; height: 100%; isolation: isolate; }
 .player-art .art-video-player {
