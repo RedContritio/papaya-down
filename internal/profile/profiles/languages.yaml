@@ -1,0 +1,61 @@
+languages:
+  prefixes:
+    zh-Hant: ""
+    zh-Hans: cn
+    ja: ja
+    en: en
+    ko: ko
+    th: th
+    vi: vi
+    ms: ms
+    de: de
+    fr: fr
+  default_order:
+    - zh-Hans
+    - zh-Hant
+    - ja
+    - en
+  names:
+    zh-Hans: 简体中文
+    zh-Hant: 繁體中文
+    ja: 日本語
+    en: English
+    ko: 한국어
+    th: ไทย
+    vi: Tiếng Việt
+    ms: Melayu
+    de: Deutsch
+    fr: Français
+  labels:
+    zh-Hant:
+      release_date: 發行日期
+      code: 編號
+      title: 標題
+      cast: 演員
+      genres: 類型
+      studio: 發行商
+      director: 導演
+    zh-Hans:
+      release_date: 发行日期
+      code: 编号
+      title: 标题
+      cast: 演员
+      genres: 类型
+      studio: 发行商
+      director: 导演
+    en:
+      release_date: Release date
+      code: Code
+      title: Title
+      cast: Cast
+      genres: Genre
+      studio: Studio
+      director: Director
+    ja:
+      release_date: 配信日
+      code: ID
+      title: タイトル
+      cast: 出演者
+      genres: ジャンル
+      studio: メーカー
+      director: 監督

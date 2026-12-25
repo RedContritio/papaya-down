@@ -1,0 +1,714 @@
+<template>
+  <div class="app">
+    <nav class="rail" :aria-label="t('nav.main')">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 512 512" fill="none">
+            <path fill="#FF783D" stroke="#103F32" stroke-width="22"
+                  d="M276 36C373 36 382 121 414 192C434 236 448 272 448 309C448 408 367 476 256 476C145 476 64 408 64 309C64 249 92 205 124 157C164 97 189 36 276 36Z"/>
+            <g fill="#103F32">
+              <ellipse cx="256" cy="124" rx="21" ry="26" transform="rotate(12 256 124)"/>
+              <ellipse cx="256" cy="196" rx="22" ry="27" transform="rotate(-8 256 196)"/>
+              <ellipse cx="256" cy="268" rx="22" ry="27"/>
+              <ellipse cx="154" cy="276" rx="22" ry="28" transform="rotate(-43 154 276)"/>
+              <ellipse cx="205" cy="330" rx="22" ry="28" transform="rotate(-43 205 330)"/>
+              <path d="M233 380C233 349 279 349 279 380C279 394 265 412 256 412C247 412 233 394 233 380Z"/>
+              <ellipse cx="307" cy="330" rx="22" ry="28" transform="rotate(43 307 330)"/>
+              <ellipse cx="358" cy="276" rx="22" ry="28" transform="rotate(43 358 276)"/>
+            </g>
+          </svg>
+        </span>
+        {{ t('app.name') }}
+      </div>
+      <button v-for="item in tabs" :key="item.id" class="nav-item" :class="{ active: tab === item.id }"
+        :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">
+        <svg class="nav-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+          stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path :d="item.icon" />
+        </svg>
+        <span>{{ item.name }}</span>
+        <span v-if="item.id === 'tasks' && activeTaskCount" class="nav-count">{{ activeTaskCount }}</span>
+        <span v-if="item.id === 'favorites' && favorites.length" class="nav-count">{{ favorites.length }}</span>
+      </button>
+      <div class="rail-foot">
+        <div v-if="boot">{{ boot.version }}</div>
+        <div v-if="boot">{{ t('nav.siteCount', { n: (sites ?? boot).sites.length }) }}</div>
+      </div>
+    </nav>
+
+    <main class="main">
+      <div class="topbar">
+        <h1>{{ currentTitle }}</h1>
+        <button v-if="boot?.ffmpeg && !boot.ffmpeg.found" type="button" class="pill warning pill-btn" @click="openFFmpegHelp">
+          ● {{ t('ffmpeg.missing') }}
+        </button>
+      </div>
+
+      <Transition name="feedback">
+        <div v-if="bootstrapError" class="panel">
+          <div role="alert">{{ bootstrapError }}</div>
+          <div class="task-actions">
+            <van-button size="small" type="primary" :loading="bootstrapPending" @click="initializeSession">{{ t('common.retry') }}</van-button>
+          </div>
+        </div>
+      </Transition>
+
+      <SearchView ref="searchView" v-show="tab === 'search'" :active="tab === 'search'" v-model:query="searchQ" v-model:group="group" v-model:search-kind="searchKind"
+        :boot="boot" :group-choices="groupChoices" :searching="searching || creating || detailLoading" :sections="sections" :tasks="tasks"
+        :pending-pages="pendingSearchPages" :sort="searchSort" :filter="searchFilter" :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :last-query="lastSearchQ"
+        :favorite-urls="favoriteUrls" :pending-favorites="pendingFavorites" :history="history" :history-pending="historyPending"
+        @toggle-favorite="toggleSearchFavorite" @remove-history="removeHistory" @clear-history="clearSearchHistory"
+        @batch="batchOpen = true" @search="startSearch" @page-change="changeSearchPage"
+        @sort-change="changeSearchSort" @filter-change="changeSearchFilter" @detail="openSearchDetail" @sites="tab = 'sites'"
+        @quick-search="quickSearch" @toggle-bookmark="toggleBookmark" @remove-bookmark="removeBookmark" />
+      <FavoritesView v-show="tab === 'favorites'" :favorites="favorites" :tasks="tasks" :pending-favorites="pendingFavorites"
+        :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :creating="creating" :submit-batch="submitBatch"
+        :group-choices="groupChoices" :site-groups="siteGroupByProvider"
+        @search="tab = 'search'"
+        @detail="openDetail" @toggle-favorite="toggleFavorite" @quick-search="quickSearch" @remove-bookmark="removeBookmark" />
+      <TasksView v-show="tab === 'tasks'" :tasks="tasks" :pending-tasks="pendingTasks" :retrying="retryingFailed"
+        :favorite-urls="favoriteUrls" :pending-favorites="pendingFavorites"
+        @detail="openDetail" @play="playTask" @cancel="cancelTask" @retry="retryTask" @prioritize="prioritizeTask"
+        @toggle-favorite="toggleFavorite" @retry-failed="retryAllFailed"
+        @batch-cancel="batchCancelTasks" @batch-retry="batchRetryTasks" @batch-delete="batchDeleteTasks" />
+      <SitesView v-show="tab === 'sites'" ref="sitesView" :sites-data="sites ?? boot"
+        :active="authenticated && tab === 'sites'" :toast-error="toastError" />
+      <SettingsView ref="settingsView" :active="tab === 'settings'" :boot="boot"
+        :host-mode="hostMode" :toast-error="toastError" @ffmpeg-help="openFFmpegHelp" />
+    </main>
+
+    <nav class="bottom-nav" :aria-label="t('nav.main')">
+      <button v-for="item in tabs" :key="item.id" :class="{ active: tab === item.id }"
+        :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">
+        <svg class="nav-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+          stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path :d="item.icon" />
+        </svg>
+        <span>{{ item.name }}</span>
+        <span v-if="item.id === 'tasks' && activeTaskCount" class="nav-count">{{ activeTaskCount }}</span>
+        <span v-if="item.id === 'favorites' && favorites.length" class="nav-count">{{ favorites.length }}</span>
+      </button>
+    </nav>
+
+    <van-popup :show="authOpen" :close-on-click-overlay="false" round class="host-popup" aria-labelledby="auth-title">
+      <form @submit.prevent="submitToken">
+        <h3 id="auth-title">{{ t('auth.title') }}</h3>
+        <input v-model="accessToken" class="token-input" type="password" :aria-label="t('auth.title')"
+          :placeholder="t('auth.placeholder')" @input="authError = ''" />
+        <div v-if="authError" class="hint" role="alert" style="color: var(--danger); margin-top: 8px">{{ authError }}</div>
+        <div class="host-actions">
+          <van-button size="small" type="primary" native-type="submit" :loading="authSubmitting" :disabled="!accessToken.trim()">{{ t('auth.continue') }}</van-button>
+        </div>
+      </form>
+    </van-popup>
+
+    <BatchLinksPopup v-model="batchOpen" :default-quality="boot?.settings?.download?.quality"
+      :creating="creating" :submit-batch="submitBatch" :sites="(sites ?? boot)?.sites || []" />
+
+    <van-popup :show="Boolean(deleteChoice)" teleport="body" round class="host-popup" aria-modal="true" aria-labelledby="delete-task-title"
+      @update:show="deleteChoice = null" @opened="deleteCancel?.$el?.focus()" @closed="restoreDeleteFocus"
+      @keydown.tab="trapDeleteFocus" @keydown.esc.prevent="deleteChoice = null">
+      <h3 id="delete-task-title">{{ t('deleteTask.title') }}</h3>
+      <p class="delete-task-name">{{ deleteChoiceLabel }}</p>
+      <div class="delete-options">
+        <van-button plain block @click="confirmDelete(false)">{{ t('deleteTask.removeOnly') }}</van-button>
+        <van-button v-if="allowDeleteFiles" type="danger" block @click="confirmDelete(true)">{{ t('deleteTask.deleteFiles') }}</van-button>
+        <van-button ref="deleteCancel" plain block @click="deleteChoice = null">{{ t('common.cancel') }}</van-button>
+      </div>
+    </van-popup>
+
+    <van-popup v-model:show="ffmpegHelpOpen" teleport="body" round class="host-popup" aria-modal="true" aria-labelledby="ffmpeg-help-title">
+      <h3 id="ffmpeg-help-title">FFmpeg</h3>
+      <template v-if="supportsInstallFFmpeg">
+        <div v-if="ffmpegInstallStatus" class="hint">{{ ffmpegInstallStatus }}</div>
+        <div class="host-actions">
+          <van-button size="small" plain :disabled="ffmpegInstalling" @click="ffmpegHelpOpen = false">{{ t('common.cancel') }}</van-button>
+          <van-button size="small" type="primary" :loading="ffmpegInstalling" @click="runHostFFmpegInstall">{{ t('ffmpeg.autoInstall') }}</van-button>
+        </div>
+      </template>
+      <template v-else>
+        <div class="ffmpeg-guide-row">
+          <code class="ffmpeg-guide-code">{{ ffmpegInstallCmd }}</code>
+          <button type="button" class="icon-btn" :title="t('ffmpeg.copyCmd')" :aria-label="t('ffmpeg.copyCmd')" @click="copyFFmpegText(ffmpegInstallCmd)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+          </button>
+        </div>
+        <div v-if="boot?.ffmpeg?.install_dir" class="ffmpeg-guide-row">
+          <code class="ffmpeg-guide-code">{{ boot.ffmpeg.install_dir }}</code>
+          <button type="button" class="icon-btn" :title="t('ffmpeg.copyDir')" :aria-label="t('ffmpeg.copyDir')" @click="copyFFmpegText(boot.ffmpeg.install_dir)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+          </button>
+        </div>
+        <div class="host-actions">
+          <van-button size="small" plain tag="a" href="https://ffmpeg.org/download.html" target="_blank" rel="noopener noreferrer">{{ t('ffmpeg.officialDownload') }}</van-button>
+          <van-button size="small" type="primary" :loading="ffmpegRechecking" @click="recheckFFmpeg">{{ t('ffmpeg.recheck') }}</van-button>
+          <van-button size="small" plain @click="ffmpegHelpOpen = false">{{ t('common.close') }}</van-button>
+        </div>
+      </template>
+    </van-popup>
+
+    <transition name="page-slide">
+      <DetailView v-if="detailOpen" ref="detailView" v-model:quality="quality" v-model:episode-sel="episodeSel" v-model:stream-sel="streamSel"
+        :detail="detail" :loading="detailLoading" :error="detailError" :variants="variants" :episodes="episodes"
+        :streams="streams" :active-stream-id="activeStreamId" :stream-probing="streamProbing"
+        :tasks="tasks" :pending-tasks="pendingTasks" :creating="creating" :series-created="seriesCreated"
+        :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :group="detailSource?.group || group"
+        :favorite="pendingFavorites.get(detailFavoriteKey) ?? favoriteUrls.has(detailFavoriteKey)"
+        :favorite-pending="pendingFavorites.has(detailFavoriteKey)" @toggle-favorite="toggleDetailFavorite"
+        @select-stream="selectStream"
+        @close="detailOpen = false" @download="startDownload" @retry="retryTask" @retry-detail="retryDetail"
+        @play="playTask" @play-online="playOnline" @tasks="viewTasks"
+        @quick-search="quickSearch" @toggle-bookmark="toggleBookmark" />
+    </transition>
+    <VideoPlayer :show="Boolean(playerOpen)" :task="playerTask" :src="playerSrc" :title="playerTitle"
+      :poster="playerPoster" :media-key="playerMediaKey" :qualities="playerQualities" @close="closePlayer" />
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
+import { showToast, showSuccessToast, showConfirmDialog } from 'vant'
+import { api, taskCoverUrl } from './api'
+import { useBookmarkMutations, useFavoriteMutations, useHistoryMutations, usePapayaDown } from './composables/usePapayaDown'
+import { stopAllCardPreviews } from './composables/useCardPreview'
+import { useDetail } from './composables/useDetail'
+import { useSearch } from './composables/useSearch'
+import { bookmarkKey, bookmarkKinds, findBookmark, normalizeKind } from './utils/bookmarks'
+import { usePopupFocus } from './composables/usePopupFocus'
+import { consumeAddLink, stripTokenParam } from './utils/links'
+import { canonicalUrl, coverUrl } from './utils/format'
+import { detectHost, setServerChannel, handleAuthCallback, canInstallFFmpeg, installFFmpeg, openMediaFile, copyPath } from './host'
+import { useI18n } from './i18n/index.js'
+
+import BatchLinksPopup from './components/BatchLinksPopup.vue'
+import SearchView from './components/SearchView.vue'
+import FavoritesView from './components/FavoritesView.vue'
+import DetailView from './components/DetailView.vue'
+import TasksView from './components/TasksView.vue'
+import SitesView from './components/SitesView.vue'
+import SettingsView from './components/SettingsView.vue'
+import VideoPlayer from './components/VideoPlayer.vue'
+
+const { t, translateServerMessage } = useI18n()
+
+const tabs = computed(() => [
+  { id: 'search', name: t('nav.search'), icon: 'M20 20l-4-4m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z' },
+  { id: 'favorites', name: t('nav.favorites'), icon: 'm12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z' },
+  { id: 'tasks', name: t('nav.tasks'), icon: 'M12 3v12m-4-4 4 4 4-4M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3' },
+  { id: 'sites', name: t('nav.sites'), icon: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18m-9-9c2.2 2.5 3.3 5.5 3.3 9s-1.1 6.5-3.3 9c-2.2-2.5-3.3-5.5-3.3-9s1.1-6.5 3.3-9Z' },
+  { id: 'settings', name: t('nav.settings'), icon: 'M4 6h5m4 0h7M9 3v6M4 12h9m4 0h3m-3-3v6M4 18h2m4 0h10M6 15v6' },
+])
+const tab = ref('search')
+const tabScroll = new Map()
+watch(tab, async (next, prev) => {
+  if (prev) tabScroll.set(prev, window.scrollY)
+  stopAllCardPreviews()
+  await nextTick()
+  window.scrollTo(0, tabScroll.get(next) || 0)
+})
+const authenticated = ref(false)
+const {
+  boot, bookmarks, favorites, history, invalidateHistory, sites, taskData, tasks, creating, createTasks, checkSession,
+  retryFailedTasks, batchTasks: batchTasksRequest,
+  cancelTask: cancelTaskRequest, retryTask: retryTaskRequest, prioritizeTask: prioritizeTaskRequest, deleteTask: deleteTaskRequest,
+} = usePapayaDown(authenticated)
+const { addBookmark, deleteBookmark } = useBookmarkMutations()
+const { isPending: retryingFailed, mutateAsync: retryFailed } = retryFailedTasks
+const batchOpen = ref(false)
+const deleteChoice = ref(null)
+const deleteChoiceLabel = computed(() => {
+  if (Array.isArray(deleteChoice.value)) return t('deleteTask.selectedCount', { n: deleteChoice.value.length })
+  return deleteChoice.value?.title || deleteChoice.value?.slug || ''
+})
+const deleteCancel = ref(null)
+const { restoreFocus: restoreDeleteFocus, trapFocus: trapDeleteFocus } = usePopupFocus(() => Boolean(deleteChoice.value))
+const allowDeleteFiles = computed(() => boot.value?.settings?.download?.allow_delete_files === true)
+const { addFavorite, deleteFavorite } = useFavoriteMutations()
+const { deleteHistory, clearHistory } = useHistoryMutations()
+const favoriteUrls = computed(() => new Map(favorites.value.map(favorite => [canonicalUrl(favorite.url), favorite])))
+const pendingFavorites = ref(new Map())
+const historyPending = ref(false)
+const pendingBookmarks = ref(new Set())
+const pendingTasks = ref(new Map())
+const detailView = ref(null)
+const sitesView = ref(null)
+const settingsView = ref(null)
+const selectedTask = ref(null)
+const onlineMedia = ref(null)
+const playerOpen = computed(() => Boolean(selectedTask.value || onlineMedia.value))
+const playerSrc = computed(() => onlineMedia.value?.src || '')
+const playerTitle = computed(() => onlineMedia.value?.title || '')
+const playerPoster = computed(() => {
+  if (onlineMedia.value?.poster) return onlineMedia.value.poster
+  const task = selectedTask.value
+  if (!task) return ''
+  if (task.status === 'done' && (task.folder || task.out)) return taskCoverUrl(task.id)
+  return coverUrl(task)
+})
+const playerMediaKey = computed(() => onlineMedia.value?.mediaKey || (selectedTask.value?.id ? `task:${selectedTask.value.id}` : ''))
+const playerQualities = computed(() => onlineMedia.value?.qualities || [])
+const playerTask = computed(() => {
+  const snapshot = selectedTask.value
+  if (!snapshot?.id || !taskData.value) return snapshot
+  return tasks.value.find(task => task.id === snapshot.id) ?? {
+    ...snapshot, status: 'deleted', out: '', message: t('toast.taskDeleted'),
+  }
+})
+const activeTaskCount = computed(() => tasks.value.filter(task => task.status === 'running' || task.status === 'queued').length)
+const hostMode = ref('Web')
+const authOpen = ref(false)
+const accessToken = ref('')
+const authError = ref('')
+const authSubmitting = ref(false)
+const bootstrapError = ref('')
+const bootstrapPending = ref(false)
+const ffmpegHelpOpen = ref(false)
+const ffmpegInstalling = ref(false)
+const ffmpegInstallStatus = ref('')
+const ffmpegRechecking = ref(false)
+const supportsInstallFFmpeg = computed(() => {
+  void hostMode.value
+  return canInstallFFmpeg()
+})
+const ffmpegInstallCmd = computed(() => {
+  const os = boot.value?.ffmpeg?.os || ''
+  if (os === 'windows') return 'winget install Gyan.FFmpeg'
+  if (os === 'darwin') return 'brew install ffmpeg'
+  return 'sudo apt install ffmpeg'
+})
+let mounted = false
+
+const currentTitle = computed(() => tabs.value.find(item => item.id === tab.value)?.name || t('app.name'))
+const groupChoices = computed(() => (sites.value ?? boot.value)?.groups || [])
+const siteGroupByProvider = computed(() => new Map(((sites.value ?? boot.value)?.sites || []).map(s => [s.id, s.group || ''])))
+
+function toastError(e) {
+  if (e?.code !== 'auth') {
+    const raw = typeof e === 'string' ? e : (e?.message || String(e))
+    showToast({ message: translateServerMessage(raw), position: 'bottom' })
+  }
+}
+
+function showCreatedTasks(r) {
+  const parts = []
+  if (r.created?.length) parts.push(t('toast.tasksAdded', { n: r.created.length }))
+  if (r.skipped?.length) parts.push(t('toast.tasksSkipped', { n: r.skipped.length }))
+  if (r.failed?.length) parts.push(t('toast.tasksFailed', { n: r.failed.length, msg: translateServerMessage(r.failed[0].message) }))
+  if (r.remaining?.length) parts.push(t('toast.tasksRemaining', { n: r.remaining.length }))
+  showToast(parts.join(t('common.listSep')) || t('toast.tasksNone'))
+}
+
+let searchApi
+const {
+  detailOpen, detailLoading, detailError, detail, detailSource,
+  streams, activeStreamId, streamSel, streamProbing,
+  variants, quality, episodes, episodeSel, seriesCreated,
+  selectStream, openDetail, openSearchDetail, retryDetail, startDownload, cleanupDetail,
+} = useDetail({
+  creating,
+  createTasks,
+  showCreatedTasks,
+  getLastSearchGroup: () => searchApi?.getLastSearchGroup() || '',
+  toastError,
+})
+const detailFavoriteKey = computed(() => {
+  const resolved = canonicalUrl(detail.value?.url)
+  const source = canonicalUrl(detailSource.value?.url)
+  if (favoriteUrls.value.has(source) || pendingFavorites.value.has(source)) return source
+  return resolved
+})
+searchApi = useSearch({
+  boot,
+  groupChoices,
+  creating,
+  detailLoading,
+  createTasks,
+  showCreatedTasks,
+  invalidateHistory,
+  openDetail,
+  switchTab: next => { tab.value = next },
+  pauseDetailPreview: () => detailView.value?.pausePreview(),
+  closeDetail: () => { detailOpen.value = false },
+  toastError,
+})
+const {
+  searchQ, searchKind, group, searching, sections, pendingSearchPages, searchView, searchSort, searchFilter, lastSearchQ,
+  getLastSearchGroup, startSearch, changeSearchSort, changeSearchFilter, changeSearchPage, resetSearch, quickSearch,
+} = searchApi
+
+async function runBookmarkAction(query, group, kind, action, message) {
+  const key = bookmarkKey(query, group, kind)
+  if (pendingBookmarks.value.has(key)) return
+  pendingBookmarks.value.add(key)
+  try {
+    await action()
+    showSuccessToast(message)
+  } catch (e) {
+    toastError(e)
+  } finally {
+    pendingBookmarks.value.delete(key)
+  }
+}
+
+function removeBookmark(bookmark) {
+  return runBookmarkAction(bookmark.query, bookmark.group, bookmark.kind, () => deleteBookmark(bookmark.id), t('toast.unfavorited'))
+}
+
+function toggleBookmark({ query, kind: requestedKind, group: bookmarkGroup = group.value, addOnly = false }) {
+  const kind = normalizeKind(requestedKind)
+  const saved = findBookmark(bookmarks.value, query, bookmarkGroup, kind)
+  if (saved) return addOnly ? undefined : removeBookmark(saved)
+  return runBookmarkAction(query, bookmarkGroup, kind, () => addBookmark({ query, kind, group: bookmarkGroup || undefined }),
+    t('toast.bookmarked', { kind: bookmarkKinds[kind], query }))
+}
+
+async function toggleFavorite(media, key = canonicalUrl(media.url)) {
+  if (!key || pendingFavorites.value.has(key)) return
+  const saved = favoriteUrls.value.get(key)
+  pendingFavorites.value.set(key, !saved)
+  try {
+    if (saved) {
+      await deleteFavorite(saved.id)
+    } else {
+      const { url, provider, group: itemGroup, slug, code, version, title, cover, preview, duration, site } = media
+      const resolvedGroup = itemGroup || siteGroupByProvider.value.get(provider) || ''
+      await addFavorite({ url, provider, group: resolvedGroup, slug, code, version, title, cover, preview, duration, site })
+    }
+    showSuccessToast(saved ? t('toast.unfavorited') : t('toast.favorited'))
+  } catch (e) {
+    toastError(e)
+  } finally {
+    pendingFavorites.value.delete(key)
+  }
+}
+
+function toggleSearchFavorite(hit) {
+  return toggleFavorite({ ...hit, group: getLastSearchGroup() })
+}
+
+function toggleDetailFavorite() {
+  const source = detailSource.value
+  return toggleFavorite({
+    ...source,
+    ...detail.value,
+    group: source.group,
+    version: detail.value.version || source.version,
+    preview: detail.value.preview || source.preview,
+    duration: detail.value.duration || source.duration,
+  }, detailFavoriteKey.value)
+}
+
+async function runHistoryAction(action, message) {
+  if (historyPending.value) return
+  historyPending.value = true
+  try {
+    await action()
+    if (message) showSuccessToast(message)
+  } catch (e) {
+    toastError(e)
+  } finally {
+    historyPending.value = false
+  }
+}
+
+function removeHistory(id) {
+  return runHistoryAction(() => deleteHistory(id))
+}
+
+function clearSearchHistory() {
+  return runHistoryAction(clearHistory, t('toast.historyCleared'))
+}
+
+function showAuthPrompt() {
+  bootstrapError.value = ''
+  authOpen.value = true
+  authenticated.value = false
+  batchOpen.value = false
+  deleteChoice.value = null
+}
+
+async function submitToken() {
+  const token = accessToken.value.trim()
+  if (!token || authSubmitting.value) return
+  authSubmitting.value = true
+  authError.value = ''
+  try {
+    await api('/api/v1/auth/login', { token })
+    await initializeSession()
+    accessToken.value = ''
+  } catch (e) {
+    authError.value = (e && e.message ? translateServerMessage(e.message) : '') || t('auth.failed')
+  } finally {
+    authSubmitting.value = false
+  }
+}
+
+async function initializeSession() {
+  if (bootstrapPending.value) return
+  bootstrapPending.value = true
+  let data
+  try {
+    data = await checkSession()
+  } catch (e) {
+    if (!mounted) return
+    if (e?.status === 401 || e?.code === 'auth') {
+      showAuthPrompt()
+    } else {
+      authOpen.value = false
+      bootstrapError.value = t('err.loadConfig')
+    }
+    return
+  } finally {
+    bootstrapPending.value = false
+  }
+  if (!mounted) return
+  bootstrapError.value = ''
+  stripTokenParam(window.location, window.history)
+  setServerChannel(data.channel)
+  authenticated.value = true
+  authOpen.value = false
+  const addUrl = consumeAddLink(window.location, window.history)
+  if (addUrl) {
+    tab.value = 'search'
+    searchQ.value = addUrl
+    void openDetail({ url: addUrl })
+  }
+  hostMode.value = await detectHost({ hostScript: data.host_script, channel: data.channel })
+  if (mounted && authenticated.value) await applyAuthCallback()
+}
+
+async function submitBatch(payload, { toast = true } = {}) {
+  if (creating.value) return null
+  try {
+    const result = await createTasks(payload)
+    const hasIssues = Boolean(
+      result.failed?.length || result.need_streams?.length || result.cancelled || result.remaining?.length
+    )
+    if (toast === true || (toast === 'success' && !hasIssues)) {
+      showCreatedTasks(result)
+    }
+    return result
+  } catch (error) {
+    toastError(error)
+    return null
+  }
+}
+
+async function runTaskAction(task, action, request, message) {
+  if (pendingTasks.value.has(task.id)) return
+  pendingTasks.value.set(task.id, action)
+  try {
+    await request()
+    showSuccessToast(message)
+  } catch (e) {
+    if (e !== 'cancel') toastError(e)
+  } finally {
+    pendingTasks.value.delete(task.id)
+  }
+}
+
+function cancelTask(task) {
+  return runTaskAction(task, 'cancel', () => cancelTaskRequest(task.id), t('toast.paused'))
+}
+
+function retryTask(task) {
+  return runTaskAction(task, 'retry', () => retryTaskRequest(task.id), task.status === 'error' ? t('toast.retried') : t('toast.resumed'))
+}
+
+function prioritizeTask(task) {
+  return runTaskAction(task, 'prioritize', () => prioritizeTaskRequest(task.id), t('toast.prioritized'))
+}
+
+function deleteTask(task) {
+  if (allowDeleteFiles.value) {
+    deleteChoice.value = task
+    return
+  }
+  return runTaskAction(task, 'delete', async () => {
+    await showConfirmDialog({ title: t('deleteTask.title'), message: t('deleteTask.confirmSingle', { name: task.title || task.slug }) })
+    await deleteTaskRequest({ id: task.id })
+  }, t('toast.taskRemoved'))
+}
+function confirmDelete(deleteFiles) {
+  const target = deleteChoice.value
+  deleteChoice.value = null
+  if (!target || (deleteFiles && !allowDeleteFiles.value)) return
+  if (Array.isArray(target)) {
+    return runBatchTasks(target.map(item => item.id), 'delete', deleteFiles,
+      count => deleteFiles ? t('toast.batchDeletedFiles', { n: count }) : t('toast.batchRemoved', { n: count }))
+  }
+  return runTaskAction(target, 'delete', () => deleteTaskRequest({ id: target.id, deleteFiles }),
+    deleteFiles ? t('toast.deletedFiles') : t('toast.removedFromList'))
+}
+
+async function runBatchTasks(ids, action, deleteFiles, message) {
+  if (!ids.length) return
+  try {
+    const r = await batchTasksRequest({ action, ids, delete_files: Boolean(deleteFiles) })
+    if (r.count) showSuccessToast(message(r.count))
+    if (r.failed?.length) toastError(r.failed[0].message)
+  } catch (e) {
+    toastError(e)
+  }
+}
+
+function batchCancelTasks(ids) {
+  return runBatchTasks(ids, 'cancel', false, count => t('toast.batchPaused', { n: count }))
+}
+
+function batchRetryTasks(ids) {
+  return runBatchTasks(ids, 'retry', false, count => t('toast.batchResumed', { n: count }))
+}
+
+async function batchDeleteTasks(selected) {
+  if (!selected.length) return
+  if (allowDeleteFiles.value) {
+    deleteChoice.value = selected
+    return
+  }
+  try {
+    await showConfirmDialog({ title: t('deleteTask.title'), message: t('deleteTask.confirmBatch', { n: selected.length }) })
+    await runBatchTasks(selected.map(item => item.id), 'delete', false, count => t('toast.batchRemoved', { n: count }))
+  } catch (e) {
+    if (e !== 'cancel') toastError(e)
+  }
+}
+
+async function runBatchTaskAction(request, message) {
+  try {
+    const { count } = await request()
+    showSuccessToast(message(count))
+  } catch (error) {
+    toastError(error)
+  }
+}
+
+function retryAllFailed() {
+  if (!retryingFailed.value) return runBatchTaskAction(retryFailed, count => t('toast.batchRetried', { n: count }))
+}
+
+async function playTask(task) {
+  stopAllCardPreviews()
+  detailView.value?.pausePreview()
+  if (task?.status === 'done' && task.out && await openMediaFile(task.out)) return
+  onlineMedia.value = null
+  selectedTask.value = task
+}
+function playOnline(media) {
+  if (!media?.src) return
+  stopAllCardPreviews()
+  detailView.value?.pausePreview()
+  selectedTask.value = null
+  onlineMedia.value = media
+}
+function closePlayer() {
+  selectedTask.value = null
+  onlineMedia.value = null
+}
+function viewTasks() {
+  detailView.value?.pausePreview()
+  detailOpen.value = false
+  tab.value = 'tasks'
+}
+
+function openFFmpegHelp() {
+  ffmpegInstallStatus.value = ''
+  ffmpegHelpOpen.value = true
+}
+
+async function copyFFmpegText(value) {
+  if (await copyPath(value)) showSuccessToast(t('toast.copied'))
+  else showToast(t('toast.copyFailed'))
+}
+
+async function recheckFFmpeg() {
+  if (ffmpegRechecking.value) return
+  ffmpegRechecking.value = true
+  try {
+    const data = await checkSession()
+    if (data?.ffmpeg?.found) {
+      ffmpegHelpOpen.value = false
+      showSuccessToast(t('ffmpeg.ready'))
+    } else {
+      showToast(t('ffmpeg.stillMissing'))
+    }
+  } catch (e) {
+    toastError(e)
+  } finally {
+    ffmpegRechecking.value = false
+  }
+}
+
+async function runHostFFmpegInstall() {
+  if (ffmpegInstalling.value) return
+  ffmpegInstalling.value = true
+  ffmpegInstallStatus.value = t('ffmpeg.installing')
+  try {
+    const ff = boot.value?.ffmpeg || {}
+    const r = await installFFmpeg({
+      os: ff.os || '',
+      arch: ff.arch || '',
+      installDir: ff.install_dir || '',
+      onProgress(p) {
+        if (p?.message) ffmpegInstallStatus.value = translateServerMessage(p.message)
+        else if (typeof p?.percent === 'number') ffmpegInstallStatus.value = t('ffmpeg.installingPct', { pct: Math.round(p.percent) })
+      },
+    })
+    if (r?.status === 'ok') {
+      const data = await checkSession()
+      if (data?.ffmpeg?.found) {
+        ffmpegHelpOpen.value = false
+        showSuccessToast(t('ffmpeg.ready'))
+      } else {
+        ffmpegInstallStatus.value = t('ffmpeg.installedRecheck')
+      }
+    } else if (r?.status === 'cancel') {
+      ffmpegInstallStatus.value = ''
+    } else if (r?.status === 'error') {
+      ffmpegInstallStatus.value = (r.msg ? translateServerMessage(r.msg) : '') || t('ffmpeg.installFailed')
+    }
+  } catch (e) {
+    ffmpegInstallStatus.value = (e?.message ? translateServerMessage(e.message) : '') || t('ffmpeg.installFailed')
+  } finally {
+    ffmpegInstalling.value = false
+  }
+}
+
+async function applyAuthCallback() {
+  try {
+    const cb = await handleAuthCallback()
+    if (!cb) return
+    if (cb.status === 'path') {
+      if (cb.kind === 'site') {
+        tab.value = 'sites'
+        await nextTick()
+        await sitesView.value?.importSitePack(cb)
+      } else if (cb.kind === 'dir') {
+        tab.value = 'settings'
+        await nextTick()
+        await settingsView.value?.applyDirectory(cb.path)
+      }
+    } else if (cb.status === 'error') {
+      toastError(cb.msg)
+    }
+  } catch (e) { toastError(e) }
+}
+
+onMounted(async () => {
+  mounted = true
+  window.addEventListener('papaya-down-auth-required', showAuthPrompt)
+  try { await initializeSession() } catch (e) { toastError(e) }
+})
+onUnmounted(() => {
+  mounted = false
+  window.removeEventListener('papaya-down-auth-required', showAuthPrompt)
+  resetSearch()
+  cleanupDetail()
+})
+</script>

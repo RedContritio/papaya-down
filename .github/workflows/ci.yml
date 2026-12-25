@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test
+        run: go test -race ./...
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check third-party licenses
+        run: GOOS=linux GOARCH=amd64 python3 tools/collect_licenses.py --out /tmp/THIRD_PARTY_LICENSES.txt
+
+      - name: Build binaries and smoke test
+        run: |
+          CGO_ENABLED=0 go build -tags embedweb -trimpath -o /tmp/papaya-down ./cmd/papaya-down
+          /tmp/papaya-down version
+          /tmp/papaya-down help
+          CGO_ENABLED=0 go build -trimpath -o /tmp/papaya-down-headless ./cmd/papaya-down
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags embedweb -trimpath -o /tmp/papaya-down.exe ./cmd/papaya-down
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -tags embedweb -trimpath -o /tmp/papaya-down-darwin ./cmd/papaya-down

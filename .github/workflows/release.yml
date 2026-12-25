@@ -1,0 +1,227 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ ! "${REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: ${REF_NAME}" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test
+        run: go test -race ./...
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Go test (embedweb)
+        run: go test -tags embedweb ./web/... ./cmd/papaya-down/...
+
+      - name: Build and package release archives
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          COMMIT="${GITHUB_SHA::7}"
+          if [ "${REF_TYPE}" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="0.0.0-test-${COMMIT}"
+          fi
+          BUILD_DATE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          LDFLAGS="-s -w -X github.com/redcontritio/papaya-down/internal/buildinfo.Version=${VERSION} -X github.com/redcontritio/papaya-down/internal/buildinfo.Commit=${COMMIT} -X github.com/redcontritio/papaya-down/internal/buildinfo.Date=${BUILD_DATE}"
+
+          rm -rf dist stage
+          mkdir -p dist stage/bins
+
+          stage_common() {
+            local dir="$1"
+            mkdir -p "${dir}/packs"
+            cp LICENSE NOTICE README.md README.en.md CHANGELOG.md CONTRIBUTING.md SECURITY.md "${dir}/"
+            cp -R docs "${dir}/docs"
+            cp packs/example.yaml "${dir}/packs/example.yaml"
+            find "${dir}" \( -name '.DS_Store' -o -name 'Thumbs.db' -o -name '._*' \) -delete
+            if find "${dir}" \( -name '.DS_Store' -o -name 'Thumbs.db' -o -name '._*' \) | grep -q .; then
+              echo "Unexpected extraneous metadata files in ${dir}" >&2
+              exit 1
+            fi
+          }
+
+          # 1. Linux & Windows (x64 + arm64)
+          for spec in \
+            "linux/amd64/linux_x64/tar.gz" \
+            "linux/arm64/linux_arm64/tar.gz" \
+            "windows/amd64/windows_x64/zip" \
+            "windows/arm64/windows_arm64/zip"
+          do
+            IFS='/' read -r GOOS GOARCH LABEL FMT <<< "${spec}"
+            PKG="papaya-down_${VERSION}_${LABEL}"
+            DIR="stage/${PKG}"
+            mkdir -p "${DIR}"
+
+            BIN="papaya-down"
+            if [ "${GOOS}" = "windows" ]; then
+              BIN="papaya-down.exe"
+            fi
+
+            echo "Building ${GOOS}/${GOARCH} -> ${PKG}.${FMT}"
+            GOOS="${GOOS}" GOARCH="${GOARCH}" CGO_ENABLED=0 \
+              go build -tags embedweb -trimpath -ldflags "${LDFLAGS}" -o "${DIR}/${BIN}" ./cmd/papaya-down
+
+            if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
+              "${DIR}/${BIN}" version
+              "${DIR}/${BIN}" help >/dev/null
+            fi
+
+            GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              python3 tools/collect_licenses.py --out "${DIR}/THIRD_PARTY_LICENSES.txt"
+            stage_common "${DIR}"
+
+            if [ "${FMT}" = "zip" ]; then
+              (cd stage && zip -qr "../dist/${PKG}.zip" "${PKG}")
+            else
+              tar -czf "dist/${PKG}.tar.gz" -C stage "${PKG}"
+            fi
+          done
+
+          # 2. macOS: build arm64 + amd64 slices, package macos_arm64.zip and macos_universal.zip
+          echo "Building darwin/arm64 & darwin/amd64 slices"
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 \
+            go build -tags embedweb -trimpath -ldflags "${LDFLAGS}" -o stage/bins/papaya-down-darwin-arm64 ./cmd/papaya-down
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 \
+            go build -tags embedweb -trimpath -ldflags "${LDFLAGS}" -o stage/bins/papaya-down-darwin-amd64 ./cmd/papaya-down
+          python3 tools/make_universal.py --out stage/bins/papaya-down-darwin-universal \
+            stage/bins/papaya-down-darwin-arm64 stage/bins/papaya-down-darwin-amd64
+
+          GOOS=darwin GOARCH=arm64 \
+            python3 tools/collect_licenses.py --out stage/bins/THIRD_PARTY_LICENSES_darwin.txt
+
+          for mac_spec in \
+            "macos_universal:stage/bins/papaya-down-darwin-universal" \
+            "macos_arm64:stage/bins/papaya-down-darwin-arm64"
+          do
+            LABEL="${mac_spec%%:*}"
+            SRC_BIN="${mac_spec#*:}"
+            PKG="papaya-down_${VERSION}_${LABEL}"
+            DIR="stage/${PKG}"
+            mkdir -p "${DIR}"
+            cp "${SRC_BIN}" "${DIR}/papaya-down"
+            chmod 755 "${DIR}/papaya-down"
+            cp stage/bins/THIRD_PARTY_LICENSES_darwin.txt "${DIR}/THIRD_PARTY_LICENSES.txt"
+            stage_common "${DIR}"
+            (cd stage && zip -qr "../dist/${PKG}.zip" "${PKG}")
+          done
+
+          (cd dist && sha256sum papaya-down_* > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          path: dist/*
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: ${REF_NAME}" >&2
+            exit 1
+          fi
+          if gh release view "${REF_NAME}" >/dev/null 2>&1; then
+            echo "Release ${REF_NAME} already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+
+          VERSION="${REF_NAME#v}"
+          cat > /tmp/release-notes.md <<EOF
+          ## 下载说明：不确定选哪个就看这里
+
+          - **Windows 用户**（绝大多数电脑，含 Win11 ARM 兼容运行）：直接下 \`papaya-down_${VERSION}_windows_x64.zip\`
+          - **Mac 用户**（不确定芯片，M 芯片与 Intel 全通用）：直接下 \`papaya-down_${VERSION}_macos_universal.zip\`
+
+          | 你的设备 / 系统 | 对应下载文件 | 说明 |
+          | --- | --- | --- |
+          | Windows 10 / 11（主流 64 位） | \`papaya-down_${VERSION}_windows_x64.zip\` | 通用首选 |
+          | Windows 10 / 11（ARM64 骁龙本 / Mac 虚拟机） | \`papaya-down_${VERSION}_windows_arm64.zip\` | ARM64 原生 |
+          | macOS（全机型通用，Apple 芯片 + Intel） | \`papaya-down_${VERSION}_macos_universal.zip\` | 通用首选，双击解压 |
+          | macOS（仅 Apple 芯片 M1 / M2 / M3 / M4） | \`papaya-down_${VERSION}_macos_arm64.zip\` | 轻量单架构 |
+          | Linux 电脑 / 服务器 / x86 NAS（x86_64） | \`papaya-down_${VERSION}_linux_x64.tar.gz\` | 主流 Linux |
+          | Linux ARM64（树莓派 4/5、ARM 服务器 / NAS） | \`papaya-down_${VERSION}_linux_arm64.tar.gz\` | ARM64 Linux |
+
+          - \`SHA256SUMS.txt\` 用于校验下载文件完整性；每个发行包内均附带完整文档（\`docs/\`）、图标、\`packs/example.yaml\` 与 \`THIRD_PARTY_LICENSES.txt\`。
+          - 本项目采用 **MITNC-1.1**（源码可见许可，详见包内 \`LICENSE\` 与 \`NOTICE\`），所含第三方开源组件各自遵循其独立许可证。
+          - 若使用第三方桌面或 NAS 外壳安装包，请前往对应外壳仓库下载。
+
+          ## 快速使用
+
+          1. 解压压缩包：Windows 直接双击 \`papaya-down.exe\`（macOS / Linux 在终端运行 \`./papaya-down\`），浏览器会自动打开 \`http://127.0.0.1:7272/\`。
+          2. 局域网其他设备访问：启动时加上 \`serve --host 0.0.0.0\`（交互终端默认生成随机口令，后台运行建议用 \`--token <口令>\` 固定），再在 **「设置」→「局域网访问」** 复制地址并在其他设备打开后输入口令即可。
+          3. 本程序默认不含任何内置站点：首次进入 **「站点」** 页导入 \`.yaml\` / \`.zip\` 站点包即可使用（格式示例见包内 \`packs/example.yaml\`），或直接粘贴 \`.m3u8\` 链接预览下载。
+          EOF
+
+          RELEASE_ARGS=(--verify-tag --title "${REF_NAME}" --notes-file /tmp/release-notes.md --generate-notes)
+          if [[ "${REF_NAME}" == *-* ]]; then
+            RELEASE_ARGS+=(--prerelease --latest=false)
+          fi
+          gh release create "${REF_NAME}" dist/* "${RELEASE_ARGS[@]}"

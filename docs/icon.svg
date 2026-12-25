@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Papaya Down · 木瓜下载器</title>
+  <path id="fruit" fill="#FF783D" stroke="#103F32" stroke-width="22"
+        d="M276 36C373 36 382 121 414 192C434 236 448 272 448 309C448 408 367 476 256 476C145 476 64 408 64 309C64 249 92 205 124 157C164 97 189 36 276 36Z"/>
+  <g id="seeds" fill="#103F32">
+    <g id="shaft">
+      <ellipse cx="256" cy="124" rx="21" ry="26" transform="rotate(12 256 124)"/>
+      <ellipse cx="256" cy="196" rx="22" ry="27" transform="rotate(-8 256 196)"/>
+      <ellipse cx="256" cy="268" rx="22" ry="27"/>
+    </g>
+    <g id="arrowhead">
+      <ellipse cx="154" cy="276" rx="22" ry="28" transform="rotate(-43 154 276)"/>
+      <ellipse cx="205" cy="330" rx="22" ry="28" transform="rotate(-43 205 330)"/>
+      <path d="M233 380C233 349 279 349 279 380C279 394 265 412 256 412C247 412 233 394 233 380Z"/>
+      <ellipse cx="307" cy="330" rx="22" ry="28" transform="rotate(43 307 330)"/>
+      <ellipse cx="358" cy="276" rx="22" ry="28" transform="rotate(43 358 276)"/>
+    </g>
+  </g>
+</svg>

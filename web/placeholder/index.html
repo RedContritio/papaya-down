@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>木瓜下载器</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --line:#242a31; --fg:#e8ecf1; --dim:#8b95a3; --accent:#ff783d; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:radial-gradient(1200px 600px at 20% -10%, #1a1f27, var(--bg)); color:var(--fg); font:15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif; padding:24px; }
+  .card { width:min(560px, 100%); background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:28px; box-shadow:0 24px 80px rgba(0,0,0,.45); }
+  .mark { display:flex; align-items:center; gap:12px; margin-bottom:18px; }
+  .mark svg { width:32px; height:32px; flex:none; display:block; }
+  h1 { font-size:20px; margin:0; letter-spacing:.5px; }
+  p { color:var(--dim); margin:8px 0 0; }
+  code { background:#0e1116; border:1px solid var(--line); border-radius:6px; padding:2px 6px; color:#cfd6df; }
+  .steps { margin:18px 0 0; padding:0; list-style:none; display:grid; gap:10px; }
+  .steps li { padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:#101419; }
+  .tag { font-size:12px; color:var(--accent); letter-spacing:1px; text-transform:uppercase; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="mark"><svg viewBox="0 0 512 512" fill="none" aria-hidden="true"><path fill="#FF783D" stroke="#103F32" stroke-width="22" d="M276 36C373 36 382 121 414 192C434 236 448 272 448 309C448 408 367 476 256 476C145 476 64 408 64 309C64 249 92 205 124 157C164 97 189 36 276 36Z"/><g fill="#103F32"><ellipse cx="256" cy="124" rx="21" ry="26" transform="rotate(12 256 124)"/><ellipse cx="256" cy="196" rx="22" ry="27" transform="rotate(-8 256 196)"/><ellipse cx="256" cy="268" rx="22" ry="27"/><ellipse cx="154" cy="276" rx="22" ry="28" transform="rotate(-43 154 276)"/><ellipse cx="205" cy="330" rx="22" ry="28" transform="rotate(-43 205 330)"/><path d="M233 380C233 349 279 349 279 380C279 394 265 412 256 412C247 412 233 394 233 380Z"/><ellipse cx="307" cy="330" rx="22" ry="28" transform="rotate(43 307 330)"/><ellipse cx="358" cy="276" rx="22" ry="28" transform="rotate(43 358 276)"/></g></svg><h1>木瓜下载器</h1></div>
+    <p>后端已经跑起来了，前端还没有构建。当前是占位页。</p>
+    <ul class="steps">
+      <li><span class="tag">next</span><br />在仓库根目录执行 <code>cd web &amp;&amp; npm install &amp;&amp; npm run build</code></li>
+      <li><span class="tag">then</span><br />用 <code>go build -tags embedweb ./cmd/papaya-down</code> 把界面嵌进二进制</li>
+      <li><span class="tag">check</span><br /><code>GET /healthz</code> 与 <code>GET /api/v1/bootstrap</code> 已可用</li>
+    </ul>
+  </div>
+</body>
+</html>

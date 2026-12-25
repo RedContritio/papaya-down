@@ -1,0 +1,869 @@
+<template>
+  <section v-show="active" class="settings-view">
+    <div class="settings" v-if="boot" :inert="restoringBackup || undefined">
+      <div class="panel">
+        <h3>{{ t('settings.sectionDownload') }}</h3>
+        <div class="dir-setting">
+          <div class="dir-setting-head">
+            <label for="download-outdir">{{ t('settings.outdir') }}</label>
+            <div role="status" class="dir-status-slot">
+              <Transition name="feedback">
+                <span v-if="dirChecking" class="dir-status">{{ t('settings.dirChecking') }}</span>
+                <span v-else-if="dirOk !== null" class="dir-status" :class="dirOk ? 'ok' : 'err'">{{ dirMsg }}</span>
+              </Transition>
+            </div>
+          </div>
+          <div class="dir-field">
+            <input id="download-outdir" v-model.trim="form.download.outdir" class="path-input"
+              :placeholder="t('settings.outdirPlaceholder')" @input="scheduleDirCheck" @blur="checkDir()" />
+            <button type="button" class="icon-btn" :title="t('settings.chooseDir')" :aria-label="t('settings.chooseDir')"
+              :disabled="dirChoosing" @click="chooseDir">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              </svg>
+            </button>
+            <button v-if="supportsOpenFolder" type="button" class="icon-btn" :title="t('settings.openDir')" :aria-label="t('settings.openDir')"
+              :disabled="dirOpening" @click="openDownloadDir">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 5h5v5M19 5l-8 8" />
+                <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
+              </svg>
+            </button>
+            <button v-else type="button" class="icon-btn" :title="t('settings.copyPath')" :aria-label="t('settings.copyPath')"
+              @click="copyDownloadDir">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="11" height="11" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="row">
+          <label for="download-quality">{{ t('settings.quality') }}</label>
+          <select id="download-quality" v-model="form.download.quality">
+            <option v-for="q in ['2160p','1080p','720p','480p','360p','auto']" :key="q">{{ q }}</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="ui-language">{{ t('settings.uiLang') }}</label>
+          <select id="ui-language" :value="locale" @change="setLocale($event.target.value)">
+            <option value="zh-CN">简体中文</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="search-language">{{ t('settings.searchLang') }}</label>
+          <select id="search-language" v-model="searchLanguage">
+            <option v-for="(label, id) in languageOptions" :key="id" :value="id">{{ label }}</option>
+          </select>
+        </div>
+        <div class="row"><label for="download-max-tasks">{{ t('settings.maxTasks') }}</label><input id="download-max-tasks" v-model.number="form.download.max_tasks" type="number" min="1" max="8" ref="tasksInput" @blur="flushAutoSave" /></div>
+        <div class="row"><label for="download-jobs">{{ t('settings.jobs') }}</label><input id="download-jobs" v-model.number="form.download.jobs" type="number" min="1" max="64" ref="jobsInput" @blur="flushAutoSave" /></div>
+        <div class="task-actions"><van-button size="small" plain @click="applyRecommend">{{ t('settings.applyRecommend') }}</van-button></div>
+        <div class="row"><label for="download-speed">{{ t('settings.speedLimit') }}</label>
+          <input id="download-speed" v-model.number="form.download.speed_limit_kb" type="number" min="0" step="any"
+            :placeholder="t('settings.zeroUnlimited')" @blur="flushAutoSave" /></div>
+        <div class="row"><label for="download-min-free">{{ t('settings.minFree') }}</label>
+          <input id="download-min-free" v-model.number="form.download.min_free_gb" type="number" min="0" step="1"
+            :placeholder="t('settings.zeroUnlimited')" @blur="flushAutoSave" /></div>
+        <div class="dir-setting">
+          <div class="dir-setting-head">
+            <label for="download-proxy">{{ t('settings.proxy') }}</label>
+          </div>
+          <div class="dir-field">
+            <input id="download-proxy" v-model.trim="form.download.proxy" class="path-input" :placeholder="t('settings.proxyPlaceholder')" @blur="flushAutoSave" />
+            <van-button size="small" plain :loading="testingProxy" @click="testProxy">{{ t('settings.testProxy') }}</van-button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>{{ t('settings.sectionMedia') }}</h3>
+        <div class="row">
+          <label for="media-layout">{{ t('settings.layout') }}</label>
+          <select id="media-layout" v-model="form.media.layout">
+            <option value="flat">{{ t('settings.layoutFlat') }}</option>
+            <option value="emby_code">{{ t('settings.layoutEmbyCode') }}</option>
+            <option value="emby_cast">{{ t('settings.layoutEmbyCast') }}</option>
+          </select>
+        </div>
+        <div class="row"><label for="media-transcode">{{ t('settings.transcode') }}</label>
+          <select id="media-transcode" v-model="form.media.transcode">
+            <option value="off">{{ t('settings.transcodeOff') }}</option>
+            <option value="hevc_qsv">HEVC QSV</option>
+            <option value="h264_qsv">H.264 QSV</option>
+            <option value="hevc_sw">{{ t('settings.transcodeHevcSw') }}</option>
+            <option value="h264_sw">{{ t('settings.transcodeH264Sw') }}</option>
+          </select>
+        </div>
+        <div class="task-actions">
+          <van-button size="small" :loading="hwLoading" @click="runHw">{{ t('settings.hwTest') }}</van-button>
+        </div>
+        <div v-if="hw" class="hint">
+          <div v-for="(v, k) in hw.modes" :key="k">
+            {{ k }}{{ t('settings.colon') }}<span :style="{ color: v.ok ? 'var(--ok)' : 'var(--danger)' }">{{ v.ok ? `${v.fps.toFixed(1)} fps / ${v.speed.toFixed(2)}x` : translateServerMessage(v.error) }}</span>
+          </div>
+        </div>
+        <div class="row"><label>{{ t('settings.metadata') }}</label><van-switch v-model="form.media.metadata" size="20" :aria-label="t('settings.metadata')" /></div>
+        <div class="safety-setting">
+          <div class="row">
+            <label>{{ t('settings.allowDeleteFiles') }}</label>
+            <van-switch v-model="form.download.allow_delete_files" size="20"
+              :aria-label="t('settings.allowDeleteFiles')"
+              @keydown.enter.space.prevent="form.download.allow_delete_files = !form.download.allow_delete_files" />
+          </div>
+        </div>
+      </div>
+
+      <div v-if="lanUrls.length" class="panel panel-wide">
+        <h3>
+          {{ t('settings.sectionLan') }}
+          <van-tag v-if="boot.token_set" plain round>{{ t('settings.tokenRequired') }}</van-tag>
+        </h3>
+        <div v-for="u in lanUrls" :key="u" class="row lan-url-row">
+          <code class="lan-url-text">{{ u }}</code>
+          <button type="button" class="icon-btn" :title="t('settings.copyUrl')" :aria-label="t('settings.copyUrl')" @click="copyText(u)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <van-collapse v-model="expandedPanels" class="settings-extras" :border="false">
+        <van-collapse-item name="advanced" :title="t('settings.sectionAdvanced')">
+          <div class="row"><label>{{ t('settings.nfo') }}</label><van-switch v-model="form.media.nfo" size="20" :aria-label="t('settings.nfo')" /></div>
+          <div class="row"><label>{{ t('settings.remux') }}</label><van-switch v-model="form.media.remux" size="20" :aria-label="t('settings.remux')" /></div>
+          <div class="row">
+            <label>{{ t('settings.backup') }}</label>
+            <span class="cache-row">
+              <van-button size="small" plain :loading="exportingBackup" @click="exportBackup">{{ t('settings.export') }}</van-button>
+              <van-button size="small" plain :loading="restoringBackup" @click="restoreBackup">{{ t('settings.restore') }}</van-button>
+            </span>
+          </div>
+          <div class="row">
+            <label>{{ t('settings.taskRecords') }}</label>
+            <van-button size="small" plain :loading="rebuildingTasks" @click="rebuildTasks">{{ t('settings.rebuildTasks') }}</van-button>
+          </div>
+        </van-collapse-item>
+        <van-collapse-item name="diagnostics" :title="t('settings.sectionDiagnostics')">
+          <div class="row"><label>{{ t('settings.diagLan') }}</label><span class="hint">{{ lanUrls[0] || t('settings.lanOff') }}</span></div>
+          <div class="row"><label>{{ t('settings.diagDevice') }}</label><span>{{ t('settings.diagDeviceVal', { cores: boot.system.cpu_cores, mem: boot.system.mem_gb }) }}</span></div>
+          <div class="row"><label>{{ t('settings.diagRecommend') }}</label><span>{{ t('settings.diagRecommendVal', { jobs: boot.recommend.jobs, tasks: boot.recommend.max_tasks }) }}</span></div>
+          <div class="row"><label>{{ t('settings.diagVersion') }}</label><span class="hint">{{ boot.build?.version || boot.version || '—' }}</span></div>
+          <div class="row"><label>{{ t('settings.diagCommit') }}</label><span class="hint">{{ boot.build?.commit || '—' }}</span></div>
+          <div class="row"><label>{{ t('settings.diagHost') }}</label><span class="hint">{{ hostMode }}</span></div>
+          <div class="row">
+            <label>FFmpeg</label>
+            <span v-if="boot.ffmpeg?.found" class="hint">{{ boot.ffmpeg.path || t('settings.ffmpegReady') }}</span>
+            <span v-else class="cache-row">
+              <span class="hint">{{ t('settings.ffmpegMissing') }}</span>
+              <van-button size="small" plain @click="emit('ffmpeg-help')">{{ supportsInstallFFmpeg ? t('settings.ffmpegInstall') : t('settings.ffmpegGet') }}</van-button>
+            </span>
+          </div>
+          <div class="row"><label>{{ t('settings.diagConfig') }}</label><span class="hint">{{ boot.paths.config }}</span></div>
+          <div class="row"><label>{{ t('settings.diagSites') }}</label><span class="hint">{{ boot.paths.sites }}</span></div>
+          <div class="row"><label>{{ t('settings.diagCache') }}</label><span class="hint">{{ boot.paths.cache }}</span></div>
+          <div class="row">
+            <label>{{ t('settings.diagCacheSize') }}</label>
+            <span class="cache-row">
+              <span class="hint">{{ cacheStats ? fmtBytes(cacheStats.total_bytes) : '—' }}</span>
+              <van-button size="small" plain :loading="clearingCache" @click="clearCache">{{ t('settings.clearCache') }}</van-button>
+            </span>
+          </div>
+          <div class="row"><label>{{ t('settings.outdir') }}</label><span class="hint">{{ boot.paths.outdir }}</span></div>
+        </van-collapse-item>
+      </van-collapse>
+    </div>
+
+    <div v-if="boot && (saveErrorText || saving || saveState)" class="settings-save-bar">
+      <span role="status" :style="saveErrorText ? { color: 'var(--danger)' } : undefined">
+        {{ saveErrorText || (saving ? t('settings.saving') : t(saveState)) }}
+      </span>
+      <div v-if="saveErrorText" class="feature-actions">
+        <van-button size="small" plain :disabled="saving" @click="discardSettings">{{ t('settings.revert') }}</van-button>
+      </div>
+    </div>
+
+    <van-popup v-model:show="dirPickerOpen" round class="host-popup" aria-labelledby="dir-picker-title">
+      <div class="dir-picker-head">
+        <h3 id="dir-picker-title">{{ dirPickerMode === 'backup' ? t('settings.dirPickerBackupTitle') : t('settings.outdir') }}</h3>
+        <button v-if="dirListing && !dirError" type="button" class="icon-btn" :title="t('settings.mkdir')" :aria-label="t('settings.mkdir')"
+          @click="toggleMkdir">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+            <path d="M12 10v6M9 13h6" />
+          </svg>
+        </button>
+      </div>
+      <nav v-if="dirListing" class="dir-breadcrumbs" :aria-label="t('settings.currentPath')">
+        <template v-for="(crumb, idx) in dirBreadcrumbs" :key="crumb.path">
+          <span v-if="idx > 0" class="dir-crumb-sep" aria-hidden="true">/</span>
+          <button type="button" class="dir-crumb" :class="{ 'is-current': idx === dirBreadcrumbs.length - 1 }"
+            @click="browseDir(crumb.path)">{{ crumb.label }}</button>
+        </template>
+      </nav>
+      <form v-if="mkdirOpen" class="dir-mkdir-row" @submit.prevent="submitMkdir">
+        <input ref="mkdirInput" v-model.trim="mkdirName" class="token-input" :placeholder="t('settings.mkdirPlaceholder')" />
+        <van-button size="small" type="primary" native-type="submit" :loading="mkdirCreating"
+          :disabled="!mkdirName">{{ t('settings.create') }}</van-button>
+        <van-button size="small" plain native-type="button" @click="mkdirOpen = false">{{ t('settings.cancel') }}</van-button>
+      </form>
+      <div class="dir-entries" :aria-busy="dirLoading">
+        <div v-if="dirLoading" class="loading-hint"><van-loading size="18" /> {{ t('settings.loading') }}</div>
+        <div v-else-if="dirError" class="hint" role="alert">{{ translateServerMessage(dirError) }}</div>
+        <template v-else-if="dirListing">
+          <van-cell v-for="entry in dirListing.entries" :key="entry.path" :title="entry.name"
+            is-link @click="browseDir(entry.path)" @keydown.enter.space.prevent="browseDir(entry.path)" />
+          <div v-if="!dirListing.entries.length" class="hint">{{ t('settings.noSubdirs') }}</div>
+        </template>
+      </div>
+      <div class="dir-picker-foot">
+        <span v-if="dirBrowseStatus" class="dir-status dir-picker-status" :class="dirBrowseCheck?.ok ? 'ok' : 'err'">
+          {{ dirBrowseStatus }}
+        </span>
+        <div class="host-actions">
+          <van-button v-if="dirError" size="small" plain @click="browseDir('')">{{ t('settings.homeDir') }}</van-button>
+          <van-button size="small" plain @click="dirPickerOpen = false">{{ t('settings.cancel') }}</van-button>
+          <van-button size="small" type="primary"
+            :disabled="dirLoading || !dirListing || !!dirError || dirBrowseCheck?.ok === false"
+            @click="confirmPickedDir(dirListing.path)">{{ t('settings.select') }}</van-button>
+        </div>
+      </div>
+    </van-popup>
+  </section>
+</template>
+
+<script setup>
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useQueryClient } from '@tanstack/vue-query'
+import { showConfirmDialog, showFailToast, showSuccessToast, showToast } from 'vant'
+import { api, url } from '../api'
+import { useSaveSettings } from '../composables/usePapayaDown'
+import { canInstallFFmpeg, canOpenFolder, copyPath, openFolder, pickBackupFile, pickDownloadDir } from '../host'
+import { t, useI18n, translateServerMessage } from '../i18n/index.js'
+import { fmtBytes } from '../utils/format'
+
+const { locale, setLocale } = useI18n()
+const props = defineProps(['active', 'boot', 'hostMode', 'toastError'])
+const emit = defineEmits(['ffmpeg-help'])
+const languageOptions = { 'zh-Hans': '简体中文', 'zh-Hant': '繁體中文', ja: '日本語', en: 'English' }
+const defaultLanguages = Object.keys(languageOptions)
+const form = ref({ download: {}, media: {}, languages: [...defaultLanguages] })
+const searchLanguage = computed({
+  get: () => form.value.languages.find(id => defaultLanguages.includes(id)) ?? defaultLanguages[0],
+  set: id => { form.value.languages = [id, ...defaultLanguages.filter(language => language !== id)] },
+})
+const savedSnapshot = computed(() => props.boot?.settings && settingsSnapshot(props.boot.settings))
+const draftSnapshot = computed(() => settingsSnapshot(form.value))
+const isDirty = computed(() => Boolean(savedSnapshot.value && draftSnapshot.value !== savedSnapshot.value))
+const expandedPanels = ref([])
+const queryClient = useQueryClient()
+const { isPending: saving, mutateAsync: save } = useSaveSettings()
+const exportingBackup = ref(false)
+const restoringBackup = ref(false)
+const rebuildingTasks = ref(false)
+const saveState = ref('')
+const saveError = ref(null)
+const saveErrorText = computed(() => {
+  if (!saveError.value) return ''
+  return saveError.value.key ? t(saveError.value.key) : translateServerMessage(saveError.value.text)
+})
+const dirCheckResult = ref(null)
+const dirMsg = computed(() => (dirCheckResult.value ? formatDirStatus(dirCheckResult.value) : ''))
+const dirOk = ref(null)
+const dirChecking = ref(false)
+const dirChoosing = ref(false)
+const dirOpening = ref(false)
+const jobsInput = ref(null)
+const tasksInput = ref(null)
+const dirPickerOpen = ref(false)
+const dirPickerMode = ref('outdir')
+const dirListing = ref(null)
+const dirLoading = ref(false)
+const dirError = ref('')
+const dirBrowseCheck = ref(null)
+const mkdirOpen = ref(false)
+const mkdirName = ref('')
+const mkdirCreating = ref(false)
+const mkdirInput = ref(null)
+const hw = ref(null)
+const hwLoading = ref(false)
+const testingProxy = ref(false)
+const cacheStats = ref(null)
+const clearingCache = ref(false)
+const supportsOpenFolder = computed(() => {
+  void props.hostMode
+  return canOpenFolder()
+})
+const supportsInstallFFmpeg = computed(() => {
+  void props.hostMode
+  return canInstallFFmpeg()
+})
+const dirBreadcrumbs = computed(() => {
+  const raw = dirListing.value?.path || ''
+  if (!raw) return []
+  const winMatch = raw.match(/^([A-Za-z]:\\)(.*)$/)
+  if (winMatch) {
+    const [, root, rest] = winMatch
+    const crumbs = [{ label: root.slice(0, 2), path: root }]
+    let cur = root
+    for (const part of rest.split('\\').filter(Boolean)) {
+      cur = cur.endsWith('\\') ? `${cur}${part}` : `${cur}\\${part}`
+      crumbs.push({ label: part, path: cur })
+    }
+    return crumbs
+  }
+  const crumbs = [{ label: '/', path: '/' }]
+  let cur = ''
+  for (const part of raw.split('/').filter(Boolean)) {
+    cur += `/${part}`
+    crumbs.push({ label: part, path: cur })
+  }
+  return crumbs
+})
+const dirBrowseStatus = computed(() => {
+  const r = dirBrowseCheck.value
+  if (!r) return ''
+  return formatDirStatus(r)
+})
+const lanUrls = computed(() => props.boot?.lan_urls || [])
+let checkingPath
+let saveTimer
+let autoSaveTimer
+let saveQueued = false
+let saveGen = 0
+let inFlightSave = null
+let dirCheckTimer
+let dirRequest = 0
+let lastTypedSnapshot = ''
+
+function formatDirStatus(r) {
+  if (!r?.ok) return r?.error ? translateServerMessage(r.error) : t('settings.dirNotWritable')
+  const prefix = r.will_create ? t('settings.dirWillCreate') : t('settings.dirWritable')
+  return r.free >= 0 ? t('settings.dirStatusFree', { status: prefix, free: fmtBytes(r.free) }) : prefix
+}
+
+function settingsDraft(settings) {
+  return {
+    download: { speed_limit_kb: 0, min_free_gb: 0, proxy: '', allow_delete_files: false, ...settings.download },
+    languages: [...(settings.languages?.length ? settings.languages : defaultLanguages)],
+    media: { layout: 'flat', ...settings.media },
+  }
+}
+
+function settingsSnapshot(settings) {
+  const draft = settingsDraft(settings)
+  delete draft.download.limit
+  delete draft.media.keep_parts
+  return JSON.stringify(draft, (_, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+  })
+}
+
+function typedFieldsSnapshot(settings) {
+  const d = settings?.download || {}
+  return JSON.stringify([d.outdir ?? '', d.proxy ?? '', d.max_tasks ?? '', d.jobs ?? '', d.speed_limit_kb ?? '', d.min_free_gb ?? ''])
+}
+
+watch(savedSnapshot, (snapshot, previous) => {
+  if (snapshot && (!previous || draftSnapshot.value === previous || restoringBackup.value)) {
+    form.value = settingsDraft(props.boot.settings)
+    lastTypedSnapshot = typedFieldsSnapshot(form.value)
+  }
+}, { immediate: true })
+
+watch(draftSnapshot, (next, prev) => {
+  if (restoringBackup.value) return
+  if (!prev || !savedSnapshot.value) return
+  if (next === savedSnapshot.value) {
+    clearTimeout(autoSaveTimer)
+    saveError.value = null
+    lastTypedSnapshot = typedFieldsSnapshot(form.value)
+    return
+  }
+  const typed = typedFieldsSnapshot(form.value)
+  const delay = typed !== lastTypedSnapshot ? 500 : 120
+  lastTypedSnapshot = typed
+  scheduleAutoSave(delay)
+})
+
+function discardSettings() {
+  clearTimeout(autoSaveTimer)
+  clearTimeout(saveTimer)
+  saveQueued = false
+  saveGen++
+  form.value = settingsDraft(props.boot.settings)
+  lastTypedSnapshot = typedFieldsSnapshot(form.value)
+  saveState.value = ''
+  saveError.value = null
+}
+
+watch(dirPickerOpen, open => {
+  if (!open) {
+    dirRequest++
+    dirLoading.value = false
+    mkdirOpen.value = false
+    mkdirName.value = ''
+    dirBrowseCheck.value = null
+  }
+}, { flush: 'sync' })
+
+watch(() => form.value.download.outdir, () => {
+  clearTimeout(dirCheckTimer)
+  checkingPath = undefined
+  dirChecking.value = false
+  dirOk.value = null
+  dirCheckResult.value = null
+}, { flush: 'sync' })
+
+watch([() => props.active, () => props.boot?.settings?.download?.outdir], ([active]) => {
+  if (active && form.value.download.outdir && dirOk.value === null) checkDir()
+  if (active) loadCacheStats()
+}, { immediate: true })
+
+watch(expandedPanels, panels => {
+  if (panels.includes('diagnostics')) loadCacheStats()
+})
+
+async function loadCacheStats() {
+  try {
+    cacheStats.value = await api('/api/v1/cache')
+  } catch (e) {
+    if (e?.code !== 'auth') cacheStats.value = null
+  }
+}
+
+async function clearCache() {
+  if (clearingCache.value) return
+  clearingCache.value = true
+  try {
+    cacheStats.value = await api('/api/v1/cache', undefined, { method: 'DELETE' })
+    showSuccessToast(t('settings.cacheCleared'))
+  } catch (e) {
+    props.toastError(e)
+  } finally {
+    clearingCache.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  clearTimeout(saveTimer)
+  clearTimeout(autoSaveTimer)
+  clearTimeout(dirCheckTimer)
+})
+
+function scheduleDirCheck() {
+  clearTimeout(dirCheckTimer)
+  if (!form.value.download.outdir) return
+  dirCheckTimer = setTimeout(() => checkDir(), 450)
+}
+
+async function chooseDir() {
+  if (dirChoosing.value) return
+  dirChoosing.value = true
+  try {
+    const r = await pickDownloadDir()
+    if (r.status === 'browse') {
+      dirPickerMode.value = 'outdir'
+      dirListing.value = null
+      dirBrowseCheck.value = null
+      dirPickerOpen.value = true
+      await browseDir(form.value.download.outdir || '')
+    } else if (r.status === 'path') {
+      await applyDirectory(r.path)
+    } else if (r.status === 'error') {
+      props.toastError(r.msg)
+    }
+  } catch (e) { props.toastError(e) } finally { dirChoosing.value = false }
+}
+
+async function confirmPickedDir(path) {
+  if (dirPickerMode.value === 'backup') {
+    dirPickerOpen.value = false
+    await saveBackupToDir(path)
+    return
+  }
+  await applyDirectory(path)
+}
+
+async function browseDir(path) {
+  const request = ++dirRequest
+  dirLoading.value = true
+  dirError.value = ''
+  dirBrowseCheck.value = null
+  mkdirOpen.value = false
+  mkdirName.value = ''
+  try {
+    const listing = await api('/api/v1/path/list', { path })
+    if (request !== dirRequest) return
+    dirListing.value = listing
+    api('/api/v1/path/check', { path: listing.path })
+      .then(check => { if (request === dirRequest) dirBrowseCheck.value = check })
+      .catch(e => {
+        if (request === dirRequest && e.code !== 'auth') {
+          dirBrowseCheck.value = { ok: false, error: e.message || '' }
+        }
+      })
+  } catch (e) {
+    if (request === dirRequest && e.code !== 'auth') dirError.value = e.message
+  } finally {
+    if (request === dirRequest) dirLoading.value = false
+  }
+}
+
+async function toggleMkdir() {
+  mkdirOpen.value = !mkdirOpen.value
+  if (mkdirOpen.value) {
+    mkdirName.value = ''
+    await nextTick()
+    mkdirInput.value?.focus()
+  }
+}
+
+async function submitMkdir() {
+  if (mkdirCreating.value || !dirListing.value || !mkdirName.value) return
+  mkdirCreating.value = true
+  try {
+    const res = await api('/api/v1/path/mkdir', { parent: dirListing.value.path, name: mkdirName.value })
+    mkdirOpen.value = false
+    mkdirName.value = ''
+    await browseDir(res.path)
+  } catch (e) {
+    props.toastError(e)
+  } finally {
+    mkdirCreating.value = false
+  }
+}
+
+async function applyDirectory(path, { autoSave = true } = {}) {
+  if (restoringBackup.value) return
+  clearTimeout(dirCheckTimer)
+  clearTimeout(autoSaveTimer)
+  form.value.download.outdir = path
+  lastTypedSnapshot = typedFieldsSnapshot(form.value)
+  dirPickerOpen.value = false
+  const ok = await checkDir()
+  if (!autoSave) return
+  if (!ok) {
+    saveError.value = dirCheckResult.value?.error
+      ? { text: dirCheckResult.value.error }
+      : { key: 'settings.dirNotWritable' }
+    showFailToast(saveErrorText.value)
+    return
+  }
+  await flushAutoSave()
+}
+
+async function openDownloadDir() {
+  if (dirOpening.value) return
+  const path = form.value.download.outdir || props.boot?.paths?.outdir
+  if (!path) {
+    showToast(t('settings.errMissingOutdir'))
+    return
+  }
+  dirOpening.value = true
+  try {
+    const r = await openFolder(path)
+    if (r.status === 'opened') showSuccessToast(t('settings.dirOpened'))
+    if (r.status === 'copied') showSuccessToast(t('settings.pathCopied'))
+    if (r.status === 'copy-failed') showFailToast(t('settings.dirOpenFailed'))
+  } catch (e) { props.toastError(e) } finally { dirOpening.value = false }
+}
+
+async function copyDownloadDir() {
+  const path = form.value.download.outdir || props.boot?.paths?.outdir
+  if (!path) {
+    showToast(t('settings.errMissingOutdir'))
+    return
+  }
+  if (await copyPath(path)) showSuccessToast(t('settings.copied'))
+  else showFailToast(t('settings.copyFailed'))
+}
+
+function applyRecommend() {
+  const { jobs, max_tasks } = props.boot.recommend
+  form.value.download.jobs = jobs
+  form.value.download.max_tasks = max_tasks
+  for (const input of [jobsInput.value, tasksInput.value]) {
+    input.classList.remove('value-highlight')
+    void input.offsetWidth
+    input.classList.add('value-highlight')
+  }
+}
+function validateSettings() {
+  const d = form.value.download || {}
+  if (!String(d.outdir || '').trim()) return 'settings.errMissingOutdir'
+  const maxTasks = Number(d.max_tasks)
+  if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > 8) return 'settings.errMaxTasks'
+  const jobs = Number(d.jobs)
+  if (!Number.isInteger(jobs) || jobs < 1 || jobs > 64) return 'settings.errJobs'
+  const speedLimit = Number(d.speed_limit_kb || 0)
+  if (!Number.isFinite(speedLimit) || speedLimit < 0) return 'settings.errSpeedLimit'
+  const minFree = Number(d.min_free_gb)
+  if (!Number.isInteger(minFree) || minFree < 0) return 'settings.errMinFree'
+  const proxy = String(d.proxy || '').trim()
+  if (proxy) {
+    try {
+      const u = new URL(proxy)
+      if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) || !u.hostname) {
+        return 'settings.errProxyFormat'
+      }
+    } catch {
+      return 'settings.errProxyFormat'
+    }
+  }
+  return ''
+}
+
+function scheduleAutoSave(delay = 450) {
+  if (restoringBackup.value) return
+  clearTimeout(autoSaveTimer)
+  autoSaveTimer = setTimeout(() => { flushAutoSave() }, delay)
+}
+
+async function flushAutoSave() {
+  clearTimeout(autoSaveTimer)
+  if (restoringBackup.value) return
+  if (!props.boot?.settings || !isDirty.value) {
+    saveError.value = null
+    return
+  }
+  if (saving.value || inFlightSave) {
+    saveQueued = true
+    return
+  }
+  const validationError = validateSettings()
+  if (validationError) {
+    saveError.value = { key: validationError }
+    return
+  }
+  const gen = ++saveGen
+  saveError.value = null
+  const run = (async () => {
+    try {
+      const targetOutdir = form.value.download.outdir
+      if (targetOutdir !== props.boot.settings.download?.outdir) {
+        const ok = await checkDir()
+        if (gen !== saveGen || restoringBackup.value) return
+        if (form.value.download.outdir !== targetOutdir) {
+          scheduleAutoSave(450)
+          return
+        }
+        if (!ok) {
+          saveError.value = dirCheckResult.value?.error
+            ? { text: dirCheckResult.value.error }
+            : { key: 'settings.dirNotWritable' }
+          return
+        }
+      }
+      clearTimeout(saveTimer)
+      saveState.value = ''
+      const submitted = settingsDraft(form.value)
+      const submittedLanguages = form.value.languages
+      const download = {
+        ...submitted.download,
+        limit: props.boot?.settings?.download?.limit ?? form.value.download.limit ?? 0,
+        speed_limit_kb: submitted.download.speed_limit_kb || 0,
+        min_free_gb: Number(submitted.download.min_free_gb),
+      }
+      const { settings } = await save({ ...submitted, download })
+      if (gen !== saveGen || restoringBackup.value) return
+      if (form.value.languages === submittedLanguages) form.value.languages = settingsDraft(settings).languages
+      for (const section of ['download', 'media']) {
+        const draft = form.value[section]
+        for (const [field, value] of Object.entries(settings[section])) {
+          if (draft[field] === submitted[section][field]) draft[field] = value
+        }
+      }
+      lastTypedSnapshot = typedFieldsSnapshot(form.value)
+      saveState.value = 'settings.saved'
+      saveTimer = setTimeout(() => { saveState.value = '' }, 1800)
+    } catch (e) {
+      if (gen !== saveGen || restoringBackup.value) return
+      saveError.value = e?.message ? { text: e.message } : { key: 'settings.saveFailed' }
+      props.toastError(e)
+    } finally {
+      if (inFlightSave === run) inFlightSave = null
+      if (saveQueued) {
+        saveQueued = false
+        if (!restoringBackup.value && gen === saveGen) flushAutoSave()
+      }
+    }
+  })()
+  inFlightSave = run
+  return run
+}
+async function checkDir({ notify = false } = {}) {
+  const path = form.value.download.outdir
+  if (!path) {
+    if (notify) showToast(t('settings.errMissingOutdir'))
+    return false
+  }
+  if (checkingPath?.path === path) {
+    checkingPath.notify ||= notify
+    return checkingPath.promise
+  }
+  dirChecking.value = true
+  const request = { path, notify, promise: null }
+  checkingPath = request
+  request.promise = (async () => {
+    let ok = false
+    try {
+      const r = await api('/api/v1/path/check', { path })
+      if (checkingPath !== request) return Boolean(r?.ok)
+      ok = Boolean(r.ok)
+      dirOk.value = ok
+      dirCheckResult.value = r
+    } catch (e) {
+      if (checkingPath !== request || e.code === 'auth') return false
+      ok = false
+      dirOk.value = false
+      dirCheckResult.value = { ok: false, error: e.message || '' }
+    } finally {
+      if (checkingPath === request) {
+        checkingPath = undefined
+        dirChecking.value = false
+      }
+    }
+    if (request.notify) {
+      if (dirOk.value) showSuccessToast(dirMsg.value)
+      else showFailToast(dirMsg.value)
+    }
+    return ok
+  })()
+  return request.promise
+}
+async function testProxy() {
+  if (testingProxy.value) return
+  testingProxy.value = true
+  try {
+    const { ok, elapsed_ms, error } = await api.testProxy(form.value.download.proxy || '')
+    if (ok) showSuccessToast(elapsed_ms == null ? t('settings.proxyOk') : t('settings.proxyOkMs', { ms: elapsed_ms }))
+    else showFailToast(error ? translateServerMessage(error) : t('settings.proxyFailed'))
+  } catch (error) {
+    props.toastError(error)
+  } finally {
+    testingProxy.value = false
+  }
+}
+
+async function copyText(value) {
+  if (await copyPath(value)) showSuccessToast(t('settings.copied'))
+  else showFailToast(t('settings.copyFailed'))
+}
+
+async function runHw() {
+  if (hwLoading.value) return
+  hwLoading.value = true
+  try {
+    hw.value = await api('/api/v1/hwtest?force=1', undefined, { timeoutMs: 95000 })
+    showSuccessToast(t('settings.hwDone'))
+  } catch (e) { props.toastError(e) } finally { hwLoading.value = false }
+}
+
+async function saveBackupToDir(dir) {
+  if (exportingBackup.value) return
+  exportingBackup.value = true
+  try {
+    const res = await api.saveBackup(dir)
+    showSuccessToast(t('settings.backupSaved', { name: res.name || t('settings.backup') }))
+  } catch (e) {
+    props.toastError(e)
+  } finally {
+    exportingBackup.value = false
+  }
+}
+
+async function exportBackup() {
+  if (exportingBackup.value) return
+  if (props.hostMode && props.hostMode !== 'Web') {
+    const r = await pickDownloadDir()
+    if (r.status === 'path') {
+      await saveBackupToDir(r.path)
+      return
+    }
+    if (r.status === 'browse') {
+      dirPickerMode.value = 'backup'
+      dirListing.value = null
+      dirBrowseCheck.value = null
+      dirPickerOpen.value = true
+      await browseDir(form.value.download.outdir || '')
+      return
+    }
+    if (r.status === 'error') props.toastError(r.msg)
+    return
+  }
+  const a = document.createElement('a')
+  a.href = url('/api/v1/backup')
+  a.download = ''
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+}
+
+async function restoreBackup() {
+  if (restoringBackup.value) return
+  try {
+    await showConfirmDialog({ title: t('settings.restoreTitle'), message: t('settings.restoreConfirm') })
+  } catch {
+    return
+  }
+  const selection = await pickBackupFile()
+  if (selection.status === 'error') {
+    props.toastError(selection.msg)
+    return
+  }
+  if (selection.status !== 'file' && selection.status !== 'path') return
+  restoringBackup.value = true
+  clearTimeout(autoSaveTimer)
+  clearTimeout(saveTimer)
+  saveQueued = false
+  saveGen++
+  saveState.value = ''
+  saveError.value = null
+  try {
+    if (inFlightSave) await inFlightSave
+    await queryClient.cancelQueries({ queryKey: ['boot'] })
+    const res = await api.restoreBackup(selection)
+    saveGen++
+    if (res?.bootstrap?.settings) {
+      form.value = settingsDraft(res.bootstrap.settings)
+      lastTypedSnapshot = typedFieldsSnapshot(form.value)
+      queryClient.setQueryData(['boot'], res.bootstrap)
+    }
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['boot'] }),
+      queryClient.invalidateQueries({ queryKey: ['sites'] }),
+      queryClient.invalidateQueries({ queryKey: ['tasks'] }),
+      queryClient.invalidateQueries({ queryKey: ['bookmarks'] }),
+      queryClient.invalidateQueries({ queryKey: ['favorites'] }),
+      queryClient.invalidateQueries({ queryKey: ['history'] }),
+    ])
+    showSuccessToast(t('settings.restoreSuccess'))
+  } catch (e) {
+    props.toastError(e)
+  } finally {
+    restoringBackup.value = false
+  }
+}
+
+async function rebuildTasks() {
+  if (rebuildingTasks.value) return
+  rebuildingTasks.value = true
+  try {
+    const r = await api.rebuildTasks()
+    await queryClient.invalidateQueries({ queryKey: ['tasks'] })
+    if (r?.added > 0) showSuccessToast(t('settings.rebuildAdded', { count: r.added }))
+    else showToast(t('settings.rebuildNone'))
+  } catch (e) {
+    props.toastError(e)
+  } finally {
+    rebuildingTasks.value = false
+  }
+}
+
+defineExpose({ applyDirectory })
+</script>

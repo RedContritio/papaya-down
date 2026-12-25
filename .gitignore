@@ -1,0 +1,33 @@
+# v1（Python 版）归档：留在磁盘上做参考，不参与版本管理
+/legacy/
+
+# 私有站点包（开源仓库仅保留示例）
+packs/*
+!packs/example.yaml
+
+# 构建产物
+/bin/
+/papaya-down
+*.fpk
+
+# 前端依赖与构建产物
+web/node_modules/
+web/dist/
+
+# 运行时数据
+downloads/
+sites/
+cache/
+config.json
+config.yaml
+tasks.json
+bookmarks.json
+favorites.json
+search_history.json
+selftest.json
+client-diag.jsonl
+*.corrupt.*
+*.log
+.DS_Store
+__pycache__/
+*.pyc
