@@ -49,7 +49,7 @@
         </div>
 
         <!-- 进行中任务：专属下载队列卡（左 3:2 满高封面 + 右三层 + 底部独立操作栏） -->
-        <div v-if="section.kind === 'active'" class="task-list" v-auto-animate>
+        <div v-if="section.kind === 'active'" class="task-list">
           <article v-for="task in section.items" :key="task.id" class="task-card task-active-card"
             :class="{ 'is-selecting': selecting, 'is-selected': selectedIds.has(task.id) }"
             @click="selecting ? toggleSelect(task.id) : null">
@@ -394,7 +394,7 @@ function compareTasks(a, b) {
     if (prioDiff !== 0) return prioDiff
     const ta = taskTimeMs(a.created)
     const tb = taskTimeMs(b.created)
-    if (ta !== tb) return pa < 2 ? ta - tb : tb - ta
+    if (ta !== tb) return ta - tb
   } else {
     const ta = taskTimeMs(a.created || a.finished)
     const tb = taskTimeMs(b.created || b.finished)
