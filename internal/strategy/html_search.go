@@ -3,6 +3,7 @@ package strategy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/redcontritio/papaya-down/internal/apperr"
 	"github.com/redcontritio/papaya-down/internal/profile"
 	"github.com/redcontritio/papaya-down/internal/scrape"
 	"github.com/redcontritio/papaya-down/internal/search"
@@ -87,33 +89,77 @@ func (h *htmlSearch) SearchPage(ctx context.Context, q search.Query) (search.Pag
 	if len(bases) == 0 {
 		return result, fmt.Errorf("站点 %s 没有 base 或 hosts", h.site.ID)
 	}
+	page, sawNotFound, err := h.searchPageOnce(ctx, bases, q, result)
+	if err == nil {
+		return page, nil
+	}
+	if sawNotFound {
+		// 站内分类专题页（如 /actresses/{query}）返回 404 代表词条不存在，
+		// 自动回退到常规全文搜索路径（如 /search/{query}）以兼容简繁/别名查询。
+		if q.Kind != "" && q.Kind != "keyword" && h.pathForKind(q.Kind) != "" && h.path != "" {
+			fallbackQ := q
+			fallbackQ.Kind = ""
+			fbPage, fbNotFound, fbErr := h.searchPageOnce(ctx, bases, fallbackQ, result)
+			if fbErr == nil {
+				return fbPage, nil
+			}
+			if fbNotFound {
+				return result, nil
+			}
+			return result, fbErr
+		}
+		return result, nil
+	}
+	return result, err
+}
+
+func (h *htmlSearch) searchPageOnce(ctx context.Context, bases []string, q search.Query, result search.PageResult) (search.PageResult, bool, error) {
 	var lastErr error
+	sawNotFound := false
 	for _, lang := range h.languages(q) {
 		var empty *search.PageResult
 		for _, base := range bases {
 			if err := ctx.Err(); err != nil {
 				if empty != nil {
-					return *empty, nil
+					return *empty, false, nil
 				}
-				return result, err
+				return result, false, err
 			}
 			page, err := h.searchBase(ctx, base, q, lang, result)
 			if err != nil {
+				if isHTTPNotFound(err) {
+					sawNotFound = true
+					lastErr = err
+					// 同站点各镜像共享词条路径，404 说明该语言下无此词条，无需继续轮询其他镜像。
+					break
+				}
 				lastErr = err
 				continue
 			}
 			if len(page.Hits) > 0 {
-				return page, nil
+				return page, false, nil
 			}
 			if empty == nil {
 				empty = &page
 			}
 		}
 		if empty != nil {
-			return *empty, nil
+			return *empty, false, nil
 		}
 	}
-	return result, lastErr
+	return result, sawNotFound, lastErr
+}
+
+func isHTTPNotFound(err error) bool {
+	if apperr.CodeOf(err) != apperr.CodeHTTPStatus {
+		return false
+	}
+	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(cause) {
+		if cause.Error() == "HTTP 404" {
+			return true
+		}
+	}
+	return false
 }
 
 func orderedKeys[V any](options map[string]V, order []string, include func(V) bool) []string {

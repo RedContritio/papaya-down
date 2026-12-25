@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/redcontritio/papaya-down/internal/apperr"
 	"github.com/redcontritio/papaya-down/internal/profile"
 	"github.com/redcontritio/papaya-down/internal/resolve"
 	"github.com/redcontritio/papaya-down/internal/search"
@@ -797,5 +798,52 @@ resolve:
 	}
 	if got := strings.Join(gotFilters, ","); got != "uncensored,subtitled" {
 		t.Fatalf("AvailableFilters = %q, want %q", got, "uncensored,subtitled")
+	}
+}
+
+func TestHTMLSearchKindNotFoundFallsBackToKeywordSearch(t *testing.T) {
+	cat, err := profile.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	site := profile.Site{Search: profile.SearchSpec{
+		Base:      "https://m1.test",
+		Hosts:     []string{"m1.test", "m2.test"},
+		Path:      "{prefix}search/{query}",
+		Paths:     map[string]string{"cast": "{prefix}actresses/{query}"},
+		Languages: []string{"zh-Hans", "en"},
+		Card:      profile.Card{Split: "<article>", Link: `href="([^"]+)"`, Title: `<h2>(.*?)</h2>`},
+	}}
+	const cards = `<article><a href="/cn/ebwh-285"><h2>EBWH-285 设乐夕日</h2></a></article>`
+	var seen []string
+	fetch := redirectFetch{getWithURL: func(req transport.Request) ([]byte, string, error) {
+		seen = append(seen, req.URL)
+		if strings.Contains(req.URL, "/actresses/") {
+			return nil, "", apperr.Wrap(apperr.CodeHTTPStatus, "请求失败: "+req.URL, fmt.Errorf("HTTP 404"))
+		}
+		if req.URL == "https://m1.test/cn/search/%E8%AE%BE%E4%B9%90%E5%A4%95%E6%97%A5" {
+			return []byte(cards), req.URL, nil
+		}
+		return nil, "", apperr.Wrap(apperr.CodeHTTPStatus, "请求失败: "+req.URL, fmt.Errorf("HTTP 404"))
+	}}
+	s := newHTMLSearch(site, fetch, cat, false)
+	res, err := s.SearchPage(t.Context(), search.Query{Kind: "cast", Text: "设乐夕日", Languages: []string{"zh-Hans", "en"}})
+	if err != nil {
+		t.Fatalf("SearchPage fallback err = %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Code != "EBWH-285" {
+		t.Fatalf("unexpected fallback hits: %+v", res.Hits)
+	}
+	// Verify 404 broke mirror loop (never hit m2.test for actresses).
+	for _, u := range seen {
+		if strings.Contains(u, "m2.test") {
+			t.Fatalf("should not probe secondary mirror after 404: %v", seen)
+		}
+	}
+
+	// If both taxonomy and fallback return 404, return empty hits with nil error.
+	resEmpty, err := s.SearchPage(t.Context(), search.Query{Kind: "cast", Text: "NobodyHere", Languages: []string{"zh-Hans"}})
+	if err != nil || len(resEmpty.Hits) != 0 {
+		t.Fatalf("all-404 result = %+v, err = %v; want empty nil error", resEmpty, err)
 	}
 }
