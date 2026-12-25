@@ -52,6 +52,16 @@ func newDiskCache(maxBytes int64) *diskCache {
 	}
 }
 
+// SetMaxBytes 动态更新字节容量上限。
+func (c *diskCache) SetMaxBytes(maxBytes int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.maxBytes = maxBytes
+	c.mu.Unlock()
+}
+
 func (c *diskCache) currentTime() time.Time {
 	if c.now != nil {
 		return c.now()

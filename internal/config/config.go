@@ -89,12 +89,20 @@ type SiteOverride struct {
 	Priority int   `yaml:"priority,omitempty" json:"priority,omitempty"`
 }
 
-// Cache 是页面/封面/试看片缓存的策略。
+// DefaultHLSCacheMaxGB 是共享 HLS 播放分片缓存的默认最大容量（GB）。
+const (
+	DefaultHLSCacheMaxGB = 10
+	MaxHLSCacheMaxGB     = 200
+)
+
+// Cache 是页面/封面/试看片/HLS 分片缓存的策略。
 type Cache struct {
 	Dir             string `yaml:"dir" json:"dir"`
 	PageTTLMinutes  int    `yaml:"page_ttl_minutes" json:"page_ttl_minutes"`
 	CoverTTLMinutes int    `yaml:"cover_ttl_minutes" json:"cover_ttl_minutes"`
 	PreviewTTLDays  int    `yaml:"preview_ttl_days" json:"preview_ttl_days"`
+	HLSMaxGB        int    `yaml:"hls_max_gb" json:"hls_max_gb"`
+	HLSTTLDays      int    `yaml:"hls_ttl_days" json:"hls_ttl_days"`
 }
 
 // Diag 是客户端诊断日志配置。
@@ -215,7 +223,13 @@ func Default() *Config {
 		SelftestMinutes: 1440,
 		ResumeOnStart:   true,
 		Diag:            Diag{Enabled: true, MaxBytes: 4 << 20},
-		Cache:           Cache{PageTTLMinutes: 360, CoverTTLMinutes: 60, PreviewTTLDays: 30},
+		Cache: Cache{
+			PageTTLMinutes:  360,
+			CoverTTLMinutes: 60,
+			PreviewTTLDays:  30,
+			HLSMaxGB:        DefaultHLSCacheMaxGB,
+			HLSTTLDays:      3,
+		},
 		Backup:          Backup{MaxEntries: DefaultBackupMaxEntries},
 	}
 }
@@ -358,6 +372,8 @@ func (c *Config) Normalize() {
 	c.Cache.PageTTLMinutes = maxInt(c.Cache.PageTTLMinutes, 0)
 	c.Cache.CoverTTLMinutes = maxInt(c.Cache.CoverTTLMinutes, 0)
 	c.Cache.PreviewTTLDays = maxInt(c.Cache.PreviewTTLDays, 0)
+	c.Cache.HLSMaxGB = clamp(c.Cache.HLSMaxGB, 0, MaxHLSCacheMaxGB)
+	c.Cache.HLSTTLDays = maxInt(c.Cache.HLSTTLDays, 0)
 	defStreams := profile.DefaultStreamPolicy()
 	if c.Resolve.Streams.Match == nil {
 		c.Resolve.Streams.Match = defStreams.Match

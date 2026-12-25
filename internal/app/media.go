@@ -567,13 +567,26 @@ func mediaFetchError(message string, err error) error {
 
 var diskFreeBytes = platform.FreeBytes
 
+// TaskRunnerOptions 配置下载执行器的可选扩展能力。
+type TaskRunnerOptions struct {
+	Sink         storage.Sink
+	WaitPriority func(ctx context.Context) error
+	ReadCache    func(segURL string) ([]byte, bool)
+}
+
 // TaskRunner 将 task.Manager 与 download.Run 连接起来（默认使用 storage.LocalSink）。
 func TaskRunner(client *transport.Client, mgr *task.Manager, outdir func() string) task.Runner {
-	return TaskRunnerWithSink(client, mgr, outdir, storage.LocalSink{})
+	return TaskRunnerWithOptions(client, mgr, outdir, TaskRunnerOptions{Sink: storage.LocalSink{}})
 }
 
 // TaskRunnerWithSink 将 task.Manager、download.Run 与可插拔成品投递目标 storage.Sink 连接起来。
 func TaskRunnerWithSink(client *transport.Client, mgr *task.Manager, outdir func() string, sink storage.Sink) task.Runner {
+	return TaskRunnerWithOptions(client, mgr, outdir, TaskRunnerOptions{Sink: sink})
+}
+
+// TaskRunnerWithOptions 将 task.Manager、download.Run、播放优先闸门、HLS 缓存与 Sink 连接起来。
+func TaskRunnerWithOptions(client *transport.Client, mgr *task.Manager, outdir func() string, opts TaskRunnerOptions) task.Runner {
+	sink := opts.Sink
 	if sink == nil {
 		sink = storage.LocalSink{}
 	}
@@ -614,8 +627,10 @@ func TaskRunnerWithSink(client *transport.Client, mgr *task.Manager, outdir func
 		res, err := download.Run(ctx, client, m, download.Request{
 			PartsKey:      t.PartsKey,
 			OutputKey:     t.ID,
-			TargetOut:   targetOut,
-			OnFinalized: func(out string) { mgr.PublishFinalOutput(t, out) },
+			TargetOut:     targetOut,
+			WaitPriority:  opts.WaitPriority,
+			ReadCache:     opts.ReadCache,
+			OnFinalized:   func(out string) { mgr.PublishFinalOutput(t, out) },
 			OutDir:        target,
 			Quality:       t.Quality,
 			StrictQuality: t.StrictQuality,

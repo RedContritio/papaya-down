@@ -245,6 +245,7 @@ type CreateTasksResp struct {
 type CacheStatsView struct {
 	PreviewBytes int64 `json:"preview_bytes"`
 	CoverBytes   int64 `json:"cover_bytes"`
+	HLSBytes     int64 `json:"hls_bytes"`
 	TotalBytes   int64 `json:"total_bytes"`
 	Files        int   `json:"files"`
 }

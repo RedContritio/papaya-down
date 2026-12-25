@@ -265,11 +265,12 @@ func playlistVariant(v Variant, pl Playlist) Variant {
 
 // Segment 是一个分片；Key 为该段的加密信息。
 type Segment struct {
-	URL           string `json:"url"`
-	Key           *Key   `json:"key,omitempty"`
-	Seq           uint64 `json:"seq"`
-	Discontinuity bool   `json:"discontinuity,omitempty"`
-	Gap           bool   `json:"gap,omitempty"`
+	URL           string  `json:"url"`
+	Duration      float64 `json:"duration,omitempty"`
+	Key           *Key    `json:"key,omitempty"`
+	Seq           uint64  `json:"seq"`
+	Discontinuity bool    `json:"discontinuity,omitempty"`
+	Gap           bool    `json:"gap,omitempty"`
 }
 
 // Key 是 EXT-X-KEY 的解析结果。
@@ -324,6 +325,7 @@ func mediaPlaylist(media *playlist.Media, sequence uint64, txt, playlistURL stri
 		}
 		out.Segments = append(out.Segments, Segment{
 			URL:           Resolve(playlistURL, segment.URI),
+			Duration:      segment.Duration.Seconds(),
 			Key:           key,
 			Seq:           sequence + uint64(i),
 			Discontinuity: segment.Discontinuity,

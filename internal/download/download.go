@@ -42,6 +42,8 @@ type Request struct {
 	OutputKey    string
 	TargetOut    string
 	Limiter      *transport.RateLimiter
+	WaitPriority func(ctx context.Context) error
+	ReadCache    func(segURL string) ([]byte, bool)
 	OnStageReady func(string)
 	OnFinalized  func(string)
 	OutDir        string
@@ -55,6 +57,114 @@ type Request struct {
 	NFO          bool
 	Transcode    string
 	KeepParts    bool
+}
+
+var (
+	remuxSem     = make(chan struct{}, 2)
+	transcodeSem = make(chan struct{}, 1)
+)
+
+// PartsLayout 描述某个下载任务解析后的播放列表与分片本地目录映射，
+// 供 download.Run 与「边下边播」直播代理严格共享同一套 parts 目录路径。
+type PartsLayout struct {
+	Label    string
+	Master   string
+	Referer  string
+	Playlist *hls.Playlist
+	Segments []hls.Segment
+	PartsDir string
+	CacheDir string
+	InitPath string
+}
+
+// ResolvePartsLayout 解析媒体流变体播放列表并计算与 download.Run 完全一致的分片目录布局。
+func ResolvePartsLayout(ctx context.Context, client Client, m resolve.Media, req Request) (*PartsLayout, error) {
+	if req.OutDir == "" {
+		req.OutDir = "downloads"
+	}
+	stream, ok := m.EffectiveStream()
+	if !ok || stream.URL == "" {
+		return nil, fmt.Errorf("没有播放地址（stream 为空）")
+	}
+	master := stream.URL
+	referer := m.StreamReferer(stream)
+	info, err := hls.ListVariants(ctx, client, master, referer)
+	if err != nil {
+		return nil, fmt.Errorf("获取清晰度失败: %w", err)
+	}
+	variant, ok := pickVariantStrict(info.Variants, req.Quality, req.StrictQuality)
+	if !ok {
+		if req.StrictQuality && req.Quality != "" && !strings.EqualFold(req.Quality, "auto") {
+			return nil, fmt.Errorf("指定的清晰度 %s 不可用", req.Quality)
+		}
+		for _, v := range info.Variants {
+			if v.Error != "" {
+				return nil, fmt.Errorf("播放列表不可用: %s", v.Error)
+			}
+		}
+		return nil, fmt.Errorf("没有可用的清晰度")
+	}
+	label := variant.Label
+	if label == "" || label == "auto" {
+		label = fmt.Sprintf("%dp", variant.Height)
+	}
+	if label == "0p" {
+		label = "auto"
+	}
+	playlistRequest := transport.Request{Referer: referer, Tries: 4, IdleTimeout: 20 * time.Second, Timeout: 2 * time.Minute}
+	variantRequest := playlistRequest
+	variantRequest.URL = variant.URL
+	pl, err := fetchPlaylist(ctx, client, variantRequest)
+	if err != nil {
+		return nil, fmt.Errorf("获取播放列表失败: %w", err)
+	}
+	if len(pl.Segments) == 0 {
+		return nil, fmt.Errorf("播放列表没有分片")
+	}
+	segments := pl.Segments
+	if req.Limit > 0 && req.Limit < len(segments) {
+		segments = segments[:req.Limit]
+	}
+	layout := config.NormalizeLayout(req.Layout)
+	root, _ := outputLocation(req.OutDir, layout, label, m)
+	sum := sha1.Sum([]byte(master))
+	partsRoot := filepath.Join(root, "parts")
+	partsName := fmt.Sprintf("%s_%x", label, sum[:4])
+	if req.PartsKey != "" {
+		keyHash := sha1.Sum([]byte(req.PartsKey))
+		partsName = fmt.Sprintf("task_%s_%x_%s_%x", safeName(req.PartsKey), keyHash[:12], label, sum[:12])
+	}
+	partsDir := filepath.Join(partsRoot, partsName)
+	cacheDir := partsDir
+	initPath := ""
+	if pl.Init != "" {
+		initHash := sha1.Sum([]byte(pl.Init))
+		cacheDir = filepath.Join(partsDir, fmt.Sprintf("map_%x", initHash))
+		initPath = filepath.Join(cacheDir, fmt.Sprintf("init_%x.mp4", initHash[:6]))
+	}
+	return &PartsLayout{
+		Label:    label,
+		Master:   master,
+		Referer:  referer,
+		Playlist: &pl,
+		Segments: segments,
+		PartsDir: partsDir,
+		CacheDir: cacheDir,
+		InitPath: initPath,
+	}, nil
+}
+
+// SegmentPath 返回分片 i 在 cacheDir 中的落盘路径（与 download.Run 完全一致）。
+func SegmentPath(cacheDir string, i int, segURL string) string {
+	return filepath.Join(cacheDir, urltool.SegName(i, segURL))
+}
+
+// WritePart 原子写入单个解密分片文件到 parts 目录。
+func WritePart(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writePart(path, data)
 }
 
 type Options = Request
@@ -216,12 +326,28 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			reuseLegacyParts(partsDir, initPath, segments)
 		}
 		if st, err := os.Lstat(initPath); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-			b, err := client.Get(ctx, pl.Init, playlistRequest)
-			if err != nil {
-				return Result{}, fmt.Errorf("下载 init 分片失败: %w", err)
+			var b []byte
+			var fromCache bool
+			if req.ReadCache != nil {
+				if raw, ok := req.ReadCache(pl.Init); ok && len(raw) > 0 {
+					b = raw
+					fromCache = true
+				}
 			}
-			if err := limiter(ctx, len(b)); err != nil {
-				return Result{}, err
+			if !fromCache {
+				if req.WaitPriority != nil {
+					if err := req.WaitPriority(ctx); err != nil {
+						return Result{}, err
+					}
+				}
+				var err error
+				b, err = client.Get(ctx, pl.Init, playlistRequest)
+				if err != nil {
+					return Result{}, fmt.Errorf("下载 init 分片失败: %w", err)
+				}
+				if err := limiter(ctx, len(b)); err != nil {
+					return Result{}, err
+				}
 			}
 			if len(b) == 0 {
 				return Result{}, fmt.Errorf("init 分片为空")
@@ -368,9 +494,23 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			return b, nil
 		}
 		keyMu.Unlock()
-		b, err := client.Get(dlCtx, uri, playlistRequest)
-		if err != nil {
-			return nil, err
+		var b []byte
+		if req.ReadCache != nil {
+			if raw, ok := req.ReadCache(uri); ok && len(raw) > 0 {
+				b = raw
+			}
+		}
+		if len(b) == 0 {
+			if req.WaitPriority != nil {
+				if err := req.WaitPriority(dlCtx); err != nil {
+					return nil, err
+				}
+			}
+			var err error
+			b, err = client.Get(dlCtx, uri, playlistRequest)
+			if err != nil {
+				return nil, err
+			}
 		}
 		keyMu.Lock()
 		keys[uri] = b
@@ -413,22 +553,38 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
 			cachedSize = st.Size()
 		} else {
-			var attemptBytes atomic.Int64
-			opts := segmentRequest
-			opts.OnBytes = func(n int) {
-				attemptBytes.Add(int64(n))
-				inFlightBytes.Add(int64(n))
-				streamedBytes.Add(int64(n))
+			var b []byte
+			var fromSharedCache bool
+			if req.ReadCache != nil {
+				if raw, ok := req.ReadCache(seg.URL); ok && len(raw) > 0 {
+					b = raw
+					fromSharedCache = true
+				}
 			}
-			b, err := client.Get(dlCtx, seg.URL, opts)
-			inFlightBytes.Add(-attemptBytes.Swap(0))
-			if err != nil {
-				fetchFailed(i, err)
-				return
-			}
-			if err := limiter(dlCtx, len(b)); err != nil {
-				fail(err)
-				return
+			if !fromSharedCache {
+				if req.WaitPriority != nil {
+					if err := req.WaitPriority(dlCtx); err != nil {
+						return
+					}
+				}
+				var attemptBytes atomic.Int64
+				opts := segmentRequest
+				opts.OnBytes = func(n int) {
+					attemptBytes.Add(int64(n))
+					inFlightBytes.Add(int64(n))
+					streamedBytes.Add(int64(n))
+				}
+				var err error
+				b, err = client.Get(dlCtx, seg.URL, opts)
+				inFlightBytes.Add(-attemptBytes.Swap(0))
+				if err != nil {
+					fetchFailed(i, err)
+					return
+				}
+				if err := limiter(dlCtx, len(b)); err != nil {
+					fail(err)
+					return
+				}
 			}
 			if seg.Key != nil {
 				key, err := getKey(seg.Key.URI)
@@ -476,6 +632,10 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			if err := writePart(path, b); err != nil {
 				fail(err)
 				return
+			}
+			if fromSharedCache {
+				cachedSize = savedSize
+				savedSize = 0
 			}
 			consecutiveFails.Store(0)
 		}
@@ -652,13 +812,21 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		switch {
 		case needFFmpeg:
 			phase, msg := "finalize", "封装 MP4"
+			sem := remuxSem
 			if transcode {
 				phase, msg = "transcode", "转码中"
+				sem = transcodeSem
 			}
 			em.emit(Progress{Phase: phase, Message: msg}, true)
-			out, err = publish(finalMP4, func(out string) error {
-				return runFFmpeg(ctx, ff, source.Name(), out, req.Transcode)
-			})
+			select {
+			case sem <- struct{}{}:
+				out, err = publish(finalMP4, func(out string) error {
+					return runFFmpeg(ctx, ff, source.Name(), out, req.Transcode)
+				})
+				<-sem
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return Result{}, ctx.Err()

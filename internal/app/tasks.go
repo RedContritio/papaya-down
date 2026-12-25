@@ -603,7 +603,7 @@ func (a *App) buildTask(media resolve.Media, req CreateTasksReq, qualityOverride
 
 	status := task.StatusQueued
 	phase := "queued"
-	message := "已排队"
+	message := "排队中"
 	if req.Paused {
 		status = task.StatusPaused
 		phase = "paused"

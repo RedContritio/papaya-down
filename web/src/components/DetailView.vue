@@ -148,7 +148,7 @@
         </div>
         <div class="dock-actions">
           <template v-if="taskInProgress">
-            <van-button type="primary" v-if="streamSrc" @click="playDetail">{{ t('detail.play') }}</van-button>
+            <van-button type="primary" @click="playDetail">{{ t('detail.play') }}</van-button>
             <van-button plain @click="emit('tasks')">{{ t('detail.tasks') }}</van-button>
           </template>
           <template v-else-if="activeTask?.status === 'done'">
@@ -159,7 +159,7 @@
             <van-button type="primary" :loading="pendingTasks.get(activeTask.id) === 'retry'" :disabled="pendingTasks.has(activeTask.id) || creating" @click="emit('retry', activeTask)">
               {{ activeTask.status === 'error' ? t('detail.retry') : t('detail.resume') }}
             </van-button>
-            <van-button plain v-if="streamSrc" @click="playDetail">{{ t('detail.play') }}</van-button>
+            <van-button plain v-if="isLiveTask(activeTask) || streamSrc" @click="playDetail">{{ t('detail.play') }}</van-button>
             <van-button plain :loading="creating" :disabled="pendingTasks.has(activeTask.id)" @click="emit('download', { force: true })">{{ t('detail.redownload') }}</van-button>
           </template>
           <template v-else>
@@ -261,9 +261,10 @@ const streamSrc = computed(() => {
   const referer = st?.referer || d.referer || d.meta?.referer || ''
   return raw ? hlsPlaylistUrl(raw, referer) : ''
 })
-const canPlayDetail = computed(() => activeTask.value?.status === 'done' || Boolean(streamSrc.value))
+const isLiveTask = task => Boolean(task?.id && ['running', 'queued', 'paused'].includes(task.status))
+const canPlayDetail = computed(() => activeTask.value?.status === 'done' || isLiveTask(activeTask.value) || Boolean(streamSrc.value))
 function playDetail() {
-  if (activeTask.value?.status === 'done') {
+  if (activeTask.value?.status === 'done' || isLiveTask(activeTask.value)) {
     emit('play', activeTask.value)
   } else if (streamSrc.value) {
     const d = props.detail

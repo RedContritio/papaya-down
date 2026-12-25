@@ -176,15 +176,17 @@ func (a *App) coverCacheDir() string {
 	return filepath.Join(cfg.CacheDir(a.StateDir()), "cover")
 }
 
-// CacheStats 返回试看片与封面磁盘缓存占用。
+// CacheStats 返回试看片、封面与 HLS 分片磁盘缓存占用。
 func (a *App) CacheStats() CacheStatsView {
 	pBytes, pFiles := cacheDirStats(a.previewCacheDir())
 	cBytes, cFiles := cacheDirStats(a.coverCacheDir())
+	hBytes, hFiles := cacheDirStats(a.hlsCacheDir())
 	return CacheStatsView{
 		PreviewBytes: pBytes,
 		CoverBytes:   cBytes,
-		TotalBytes:   pBytes + cBytes,
-		Files:        pFiles + cFiles,
+		HLSBytes:     hBytes,
+		TotalBytes:   pBytes + cBytes + hBytes,
+		Files:        pFiles + cFiles + hFiles,
 	}
 }
 
@@ -220,12 +222,21 @@ func (a *App) ClearCache() (CacheStatsView, error) {
 	} else {
 		errC = clearCacheDir(a.coverCacheDir())
 	}
+	var errH error
+	if a.hlsCache != nil {
+		errH = a.hlsCache.Clear(a.hlsCacheDir())
+	} else {
+		errH = clearCacheDir(a.hlsCacheDir())
+	}
 	a.pages.Clear()
 	if errP != nil {
 		return a.CacheStats(), errP
 	}
 	if errC != nil {
 		return a.CacheStats(), errC
+	}
+	if errH != nil {
+		return a.CacheStats(), errH
 	}
 	return a.CacheStats(), nil
 }

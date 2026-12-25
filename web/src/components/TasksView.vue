@@ -214,6 +214,9 @@
     </div>
     <Teleport to="body">
       <div v-if="menuTask" ref="menuEl" class="task-action-menu" role="menu" :style="menuStyle" @click.stop>
+        <button v-if="canPlayMenuTask(menuTask)" type="button" class="task-action-menu-item" role="menuitem" @click="runMenuPlay">
+          {{ t('tasks.play') }}
+        </button>
         <button v-if="menuTask.url" type="button" class="task-action-menu-item" role="menuitem" @click="runMenuDetail">
           {{ t('tasks.detail') }}
         </button>
@@ -318,19 +321,30 @@ function closeTaskMenu() {
   menuTask.value = null
 }
 
+function canPlayMenuTask(task) {
+  return Boolean(task?.id && ['running', 'queued', 'paused'].includes(task.status))
+}
+
 function toggleTaskMenu(task, event) {
   if (menuTask.value?.id === task.id) {
     closeTaskMenu()
     return
   }
   const rect = event.currentTarget.getBoundingClientRect()
-  const menuHeight = task.url ? 84 : 44
+  const itemCount = 1 + (task.url ? 1 : 0) + (canPlayMenuTask(task) ? 1 : 0)
+  const menuHeight = itemCount * 40 + 8
   const openUp = rect.bottom + menuHeight + 12 > window.innerHeight && rect.top - menuHeight - 8 > 0
   const right = Math.max(8, window.innerWidth - rect.right)
   menuStyle.value = openUp
     ? { bottom: `${window.innerHeight - rect.top + 4}px`, right: `${right}px` }
     : { top: `${rect.bottom + 4}px`, right: `${right}px` }
   menuTask.value = task
+}
+
+function runMenuPlay() {
+  const target = menuTask.value
+  closeTaskMenu()
+  if (target) emit('play', target)
 }
 
 function runMenuDetail() {

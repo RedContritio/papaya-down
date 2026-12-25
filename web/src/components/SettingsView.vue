@@ -137,6 +137,10 @@
             <label for="search-prefetch-pages">{{ t('settings.prefetchPages') }}</label>
             <input id="search-prefetch-pages" v-model.number="form.search.prefetch_pages" type="number" min="0" max="3" step="1" @blur="flushAutoSave" />
           </div>
+          <div class="row">
+            <label for="cache-hls-max-gb">{{ t('settings.hlsCacheMaxGb') }}</label>
+            <input id="cache-hls-max-gb" v-model.number="form.cache.hls_max_gb" type="number" min="0" max="200" step="1" @blur="flushAutoSave" />
+          </div>
           <div class="row"><label>{{ t('settings.nfo') }}</label><van-switch v-model="form.media.nfo" size="20" :aria-label="t('settings.nfo')" /></div>
           <div class="row"><label>{{ t('settings.remux') }}</label><van-switch v-model="form.media.remux" size="20" :aria-label="t('settings.remux')" /></div>
           <div class="row">
@@ -258,7 +262,7 @@ const props = defineProps(['active', 'boot', 'hostMode', 'toastError'])
 const emit = defineEmits(['ffmpeg-help'])
 const languageOptions = { 'zh-Hans': '简体中文', 'zh-Hant': '繁體中文', ja: '日本語', en: 'English' }
 const defaultLanguages = Object.keys(languageOptions)
-const form = ref({ download: {}, media: {}, search: { prefetch_pages: 1 }, languages: [...defaultLanguages] })
+const form = ref({ download: {}, media: {}, search: { prefetch_pages: 1 }, cache: { hls_max_gb: 10 }, languages: [...defaultLanguages] })
 const searchLanguage = computed({
   get: () => form.value.languages.find(id => defaultLanguages.includes(id)) ?? defaultLanguages[0],
   set: id => { form.value.languages = [id, ...defaultLanguages.filter(language => language !== id)] },
@@ -360,6 +364,7 @@ function settingsDraft(settings) {
     languages: [...(settings.languages?.length ? settings.languages : defaultLanguages)],
     media: { layout: 'flat', ...settings.media },
     search: { prefetch_pages: 1, ...settings.search },
+    cache: { hls_max_gb: 10, ...settings.cache },
   }
 }
 
@@ -376,7 +381,8 @@ function settingsSnapshot(settings) {
 function typedFieldsSnapshot(settings) {
   const d = settings?.download || {}
   const s = settings?.search || {}
-  return JSON.stringify([d.outdir ?? '', d.proxy ?? '', d.max_tasks ?? '', d.jobs ?? '', d.speed_limit_kb ?? '', d.min_free_gb ?? '', s.prefetch_pages ?? ''])
+  const c = settings?.cache || {}
+  return JSON.stringify([d.outdir ?? '', d.proxy ?? '', d.max_tasks ?? '', d.jobs ?? '', d.speed_limit_kb ?? '', d.min_free_gb ?? '', s.prefetch_pages ?? '', c.hls_max_gb ?? ''])
 }
 
 watch(savedSnapshot, (snapshot, previous) => {
@@ -617,6 +623,9 @@ function validateSettings() {
   const rawPrefetch = form.value.search?.prefetch_pages
   const prefetchPages = rawPrefetch === '' || rawPrefetch === null || rawPrefetch === undefined ? NaN : Number(rawPrefetch)
   if (!Number.isInteger(prefetchPages) || prefetchPages < 0 || prefetchPages > 3) return 'settings.errPrefetchPages'
+  const rawHlsCache = form.value.cache?.hls_max_gb
+  const hlsCacheMaxGb = rawHlsCache === '' || rawHlsCache === null || rawHlsCache === undefined ? NaN : Number(rawHlsCache)
+  if (!Number.isInteger(hlsCacheMaxGb) || hlsCacheMaxGb < 0 || hlsCacheMaxGb > 200) return 'settings.errHlsCacheMaxGb'
   const proxy = String(d.proxy || '').trim()
   if (proxy) {
     try {
@@ -686,10 +695,14 @@ async function flushAutoSave() {
         ...submitted.search,
         prefetch_pages: Number(submitted.search.prefetch_pages),
       }
-      const { settings } = await save({ ...submitted, download, search })
+      const cache = {
+        ...submitted.cache,
+        hls_max_gb: Number(submitted.cache.hls_max_gb),
+      }
+      const { settings } = await save({ ...submitted, download, search, cache })
       if (gen !== saveGen || restoringBackup.value) return
       if (form.value.languages === submittedLanguages) form.value.languages = settingsDraft(settings).languages
-      for (const section of ['download', 'media', 'search']) {
+      for (const section of ['download', 'media', 'search', 'cache']) {
         const draft = form.value[section]
         for (const [field, value] of Object.entries(settings[section] || {})) {
           if (draft[field] === submitted[section][field]) draft[field] = value

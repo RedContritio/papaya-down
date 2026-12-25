@@ -850,3 +850,81 @@ func TestManualPausePersistsAcrossRestart(t *testing.T) {
 	requireTask(t, reloaded, "run-pause", StatusPaused)
 	requireTask(t, reloaded, "q-pause", StatusPaused)
 }
+
+func TestFinalizeReleasesDownloadSlotImmediately(t *testing.T) {
+	m := New(func() int { return 1 })
+	defer m.Stop()
+
+	task1Downloading := make(chan struct{})
+	enterFinalize := make(chan struct{})
+	finishTask1 := make(chan struct{})
+	task2Started := make(chan struct{})
+	task3Started := make(chan struct{})
+	finishTask2 := make(chan struct{})
+
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		switch tk.ID {
+		case "t1":
+			close(task1Downloading)
+			<-enterFinalize
+			m.Report(tk.ID, Progress{Phase: "finalize", Message: "封装中"})
+			<-finishTask1
+			return Result{File: "/tmp/t1.mp4"}
+		case "t2":
+			close(task2Started)
+			<-finishTask2
+			return Result{File: "/tmp/t2.mp4"}
+		case "t3":
+			close(task3Started)
+			return Result{File: "/tmp/t3.mp4"}
+		default:
+			return Result{File: "/tmp/" + tk.ID + ".mp4"}
+		}
+	})
+
+	m.Add(&Task{ID: "t1", Title: "T1"})
+	m.Add(&Task{ID: "t2", Title: "T2"})
+	m.Add(&Task{ID: "t3", Title: "T3"})
+	m.Pump()
+
+	<-task1Downloading
+	// While t1 is still downloading, t2 must remain queued.
+	select {
+	case <-task2Started:
+		t.Fatalf("t2 started while t1 was still downloading")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Once t1 enters finalize, its download slot is released immediately and t2 starts.
+	close(enterFinalize)
+	select {
+	case <-task2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("t2 did not start after t1 entered finalize")
+	}
+
+	// Finishing t1 must NOT double-decrement activeRunners (t3 must still wait for t2).
+	close(finishTask1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := m.Get("t1"); ok && got.Status == StatusDone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	requireTask(t, m, "t1", StatusDone)
+
+	select {
+	case <-task3Started:
+		t.Fatalf("t3 started while t2 still held the only download slot (double decrement bug)")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Now finishing t2 releases the slot and starts t3.
+	close(finishTask2)
+	select {
+	case <-task3Started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("t3 did not start after t2 finished")
+	}
+}

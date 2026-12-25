@@ -63,6 +63,8 @@ cache:
   page_ttl_minutes: 360
   cover_ttl_minutes: 60
   preview_ttl_days: 30  # 0 = 仅按容量淘汰
+  hls_max_gb: 10        # 0..200，纯在线播放 HLS 分片缓存上限（GB，0 = 关闭）
+  hls_ttl_days: 3       # 0 = 仅按容量淘汰
 backup:
   max_entries: 65536    # 任意正整数，默认 65536
 ```
@@ -77,7 +79,7 @@ backup:
 | `server` | `token` | `string` | `""` | 固定 TCP 通道访问口令；导出配置备份时自动剔除。 |
 | `download` | `outdir` | `string` | `"downloads"` | 下载根目录；支持 `~/` 展开。 |
 | `download` | `jobs` | `int` | `16` | 单任务分片下载并发数，收敛到 `1..64`。 |
-| `download` | `max_tasks` | `int` | `2` | 最大同时执行任务数，收敛到 `1..8`。 |
+| `download` | `max_tasks` | `int` | `2` | 最大同时下载任务数，收敛到 `1..8`（进入封装/转码/元数据阶段后立即释放名额给下一项）。 |
 | `download` | `quality` | `string` | `"1080p"` | 枚举：`2160p` \| `1080p` \| `720p` \| `480p` \| `360p` \| `auto`。 |
 | `download` | `speed_limit_kb` | `float64` | `0` | 全局下载限速（KB/s，1 KB = 1024 B，支持小数；`<=0` 表示不限速）。 |
 | `download` | `min_free_gb` | `int` | `0` | 磁盘余量保护阈值（GB），收敛到 `0..10000`；`0` 表示不限制。 |
@@ -95,7 +97,7 @@ backup:
 | 顶层 | `selftest_minutes` | `int` | `1440` | 自动搜索自检间隔，单位为分钟，0 表示关闭。 |
 | 顶层 | `resume_on_start` | `bool` | `true` | 启动时尝试恢复带媒体快照且标为 `paused + auto_resume: true` 的任务。 |
 | `diag` | `enabled` / `max_bytes` | `bool` / `int` | `true` / `4194304` | 客户端诊断日志开关与文件大小上限（默认 4 MiB）。 |
-| `cache` | `dir` / `page_ttl_minutes` / `cover_ttl_minutes` / `preview_ttl_days` | `string` / `int` | `""` / `360` / `60` / `30` | 目录留空使用 `<state>/cache`。页面、封面的 TTL 为 0 时跳过缓存读写，试看片的 TTL 为 0 时仅按容量淘汰。 |
+| `cache` | `dir` / `page_ttl_minutes` / `cover_ttl_minutes` / `preview_ttl_days` / `hls_max_gb` / `hls_ttl_days` | `string` / `int` | `""` / `360` / `60` / `30` / `10` / `3` | 目录留空使用 `<state>/cache`。`hls_max_gb` 收敛到 `0..200`（`0` 关闭在线播放 HLS 分片缓存）；试看片与 HLS 缓存的 TTL 为 `0` 时仅按容量淘汰。 |
 | `backup` | `max_entries` | `int` | `65536` | 配置备份 ZIP 允许的最大条目数（`<=0` 时归一化为 `65536`）。 |
 
 ### 环境变量与路径解析
@@ -115,6 +117,7 @@ backup:
 | 详情页 HTML | 进程内存 | 128 条 | `cache.page_ttl_minutes`（默认 **360 分钟**） | TTL 过期清理 + 最早过期项淘汰；`POST /api/v1/resolve` 传 `bypass_cache: true` 可绕过。 |
 | 封面代理 | `<cache>/cover` | **128 MiB** | `cache.cover_ttl_minutes`（默认 **60 分钟**） | S3-FIFO 字节限额 + 固定 TTL；目录内隐藏索引 `.s3fifo.json`。 |
 | 试看片代理 | `<cache>/preview` | **512 MiB**（单文件缓存上限 **64 MiB**，Range spool 上限 **256 MiB**） | `cache.preview_ttl_days`（默认 **30 天**，`0` = 仅按容量淘汰） | S3-FIFO 字节限额 + 固定 TTL；目录内隐藏索引 `.s3fifo.json`。 |
+| HLS 播放分片 | `<cache>/hls` | `cache.hls_max_gb`（默认 **10 GB**，`0..200`；单分片上限 **32 MiB**） | `cache.hls_ttl_days`（默认 **3 天**，`0` = 仅按容量淘汰） | S3-FIFO 字节限额 + 固定 TTL；供纯在线回拖与后续新建下载任务复用（已建任务边下边播直接共享 `parts/`，零双写）。 |
 
 S3-FIFO 磁盘缓存实现要点（`internal/app/disk_cache.go`）：
 - 采用 **Small（10% 预算）+ Main（90% 预算）+ Ghost（最多 2048 个历史键）** 三队列结构，单条目频次上限 `3`。

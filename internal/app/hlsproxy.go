@@ -17,15 +17,23 @@ import (
 
 var hlsURIAttrRe = regexp.MustCompile(`URI="([^"]+)"`)
 
-// HLSStream 是一段正在代理回传的上游 HLS 分片或密钥流。
+// HLSStream 是一段正在代理回传的上游或本地缓存 HLS 分片或密钥流。
 type HLSStream struct {
-	Upstream    *http.Response
-	Reader      io.Reader
-	ContentType string
+	Upstream      *http.Response
+	Reader        io.Reader
+	Closer        io.Closer
+	ContentType   string
+	ContentLength int64
 }
 
 func (s *HLSStream) Close() error {
-	if s == nil || s.Upstream == nil {
+	if s == nil {
+		return nil
+	}
+	if s.Closer != nil {
+		return s.Closer.Close()
+	}
+	if s.Upstream == nil {
 		return nil
 	}
 	return s.Upstream.Body.Close()
@@ -62,6 +70,8 @@ func (a *App) ProxyHLSPlaylist(ctx context.Context, rawURL, referer string) ([]b
 	if a.opts.Client == nil {
 		return nil, apperr.New(apperr.CodeInternal, "传输层未初始化")
 	}
+	release := a.playback.Enter()
+	defer release()
 	ref := sanitizeReferer(referer)
 	body, finalURL, err := a.opts.Client.GetTextWithURL(ctx, transport.Request{
 		URL: rawURL, Referer: ref, Tries: 3, IdleTimeout: 15 * time.Second, Timeout: 30 * time.Second,
@@ -119,16 +129,25 @@ func rewriteHLSPlaylist(body, baseURL, referer string) string {
 	return strings.Join(out, "\n")
 }
 
-// OpenHLSSegment 代理上游 HLS 分片/init/密钥字节流，并对伪装扩展名（如 .jpeg）嗅探真实 MIME。
+// OpenHLSSegment 优先从共享 S3-FIFO HLS 缓存读取分片；未命中时以播放最高优先级代理上游并流式回填缓存。
 func (a *App) OpenHLSSegment(ctx context.Context, rawURL, referer, rangeHeader string) (*HLSStream, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	ctx, err := mediaTarget(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}
+	if rangeHeader == "" {
+		if f, size, ok := a.openHLSCacheFile(rawURL); ok {
+			reader := bufio.NewReader(f)
+			head, _ := reader.Peek(16)
+			ctype := sniffHLSSegmentType(head, "")
+			return &HLSStream{Reader: reader, Closer: f, ContentType: ctype, ContentLength: size}, nil
+		}
+	}
 	if a.opts.Client == nil {
 		return nil, apperr.New(apperr.CodeInternal, "传输层未初始化")
 	}
+	release := a.playback.Enter()
 	headers := map[string]string{"Accept-Encoding": "identity"}
 	if rangeHeader != "" {
 		headers["Range"] = rangeHeader
@@ -137,13 +156,21 @@ func (a *App) OpenHLSSegment(ctx context.Context, rawURL, referer, rangeHeader s
 		URL: rawURL, Referer: sanitizeReferer(referer), Headers: headers, Timeout: 60 * time.Second,
 	})
 	if err != nil {
+		release()
 		return nil, mediaFetchError("读取分片失败", err)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		_ = resp.Body.Close()
+		release()
 		return nil, apperr.New(apperr.CodeNetwork, "分片源站返回异常")
 	}
-	reader := bufio.NewReader(resp.Body)
+	var body io.ReadCloser
+	if rangeHeader == "" && resp.StatusCode == http.StatusOK {
+		body = a.wrapHLSCacheStream(resp.Body, resp.Body, release, rawURL)
+	} else {
+		body = &releaseReadCloser{ReadCloser: resp.Body, release: release}
+	}
+	reader := bufio.NewReader(body)
 	peekSize := 16
 	if resp.ContentLength >= 0 && int64(peekSize) > resp.ContentLength {
 		peekSize = int(resp.ContentLength)
@@ -153,7 +180,24 @@ func (a *App) OpenHLSSegment(ctx context.Context, rawURL, referer, rangeHeader s
 		head, _ = reader.Peek(peekSize)
 	}
 	ctype := sniffHLSSegmentType(head, resp.Header.Get("Content-Type"))
-	return &HLSStream{Upstream: resp, Reader: reader, ContentType: ctype}, nil
+	return &HLSStream{Upstream: resp, Reader: reader, Closer: body, ContentType: ctype, ContentLength: resp.ContentLength}, nil
+}
+
+type releaseReadCloser struct {
+	io.ReadCloser
+	release func()
+	once    bool
+}
+
+func (r *releaseReadCloser) Close() error {
+	err := r.ReadCloser.Close()
+	if !r.once {
+		r.once = true
+		if r.release != nil {
+			r.release()
+		}
+	}
+	return err
 }
 
 func sniffHLSSegmentType(head []byte, fallback string) string {

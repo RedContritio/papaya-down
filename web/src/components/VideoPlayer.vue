@@ -71,6 +71,7 @@ const source = computed(() => {
   const { task, src } = props
   if (src) return src
   if (task?.status === 'done') return isRawTS(task) ? taskLiveUrl(task.id) : taskStreamUrl(task.id)
+  if (task?.id && ['running', 'queued', 'paused'].includes(task.status)) return taskLiveUrl(task.id)
   return ''
 })
 
@@ -653,8 +654,10 @@ watch([() => props.show, containerEl, () => props.task?.id, source],
       loading.value = false
       failed.value = false
       controlsVisible.value = true
-    } else if (!session || session.taskId !== taskId || session.container !== container || src !== session.requestedSource) {
+    } else if (!session || session.taskId !== taskId || session.container !== container) {
       load(src)
+    } else if (src !== session.requestedSource) {
+      switchSource(session, src, src)
     }
   }, { flush: 'post' })
 

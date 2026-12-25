@@ -1054,7 +1054,7 @@ func TestTaskLivePlaylistDoneTSFallback(t *testing.T) {
 		Out:    tsPath,
 		Total:  10,
 	})
-	body, err := a.TaskLivePlaylist("ts-done")
+	body, err := a.TaskLivePlaylist(context.Background(), "ts-done")
 	if err != nil {
 		t.Fatalf("TaskLivePlaylist(ts-done) = %v", err)
 	}

@@ -366,6 +366,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/stream", s.handleTaskStream)
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/cover", s.handleTaskCover)
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/live.m3u8", s.handleTaskLivePlaylist)
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/live-init", s.handleTaskLiveInit)
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/live-seg/{index}", s.handleTaskLiveSegment)
 	s.mux.HandleFunc("GET /api/v1/hls/playlist", s.handleHLSPlaylist)
 	s.mux.HandleFunc("GET /api/v1/hls/segment", s.handleHLSSegment)
 	s.mux.HandleFunc("GET /api/v1/cover", s.handleCover)

@@ -451,7 +451,10 @@ func (s *Server) handleTaskCover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskLivePlaylist(w http.ResponseWriter, r *http.Request) {
-	body, err := s.app.TaskLivePlaylist(r.PathValue("id"))
+	body, err := s.app.TaskLivePlaylist(r.Context(), r.PathValue("id"))
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	if err != nil {
 		writeError(w, err)
 		return
@@ -459,6 +462,35 @@ func (s *Server) handleTaskLivePlaylist(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(body)
+}
+
+func (s *Server) handleTaskLiveInit(w http.ResponseWriter, r *http.Request) {
+	stream, err := s.app.OpenTaskLiveInit(r.Context(), r.PathValue("id"))
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	serveHLSStream(w, stream)
+}
+
+func (s *Server) handleTaskLiveSegment(w http.ResponseWriter, r *http.Request) {
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || index < 0 {
+		writeError(w, apperr.New(apperr.CodeInvalidInput, "无效的分片索引"))
+		return
+	}
+	stream, err := s.app.OpenTaskLiveSegment(r.Context(), r.PathValue("id"), index)
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	serveHLSStream(w, stream)
 }
 
 func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request) {
@@ -486,18 +518,28 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	serveHLSStream(w, stream)
+}
+
+func serveHLSStream(w http.ResponseWriter, stream *app.HLSStream) {
 	defer stream.Close()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 	w.Header().Set("Content-Type", stream.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "no-store")
-	for _, key := range []string{"Content-Range", "Accept-Ranges", "Content-Length"} {
-		if value := stream.Upstream.Header.Get(key); value != "" {
-			w.Header().Set(key, value)
+	status := http.StatusOK
+	if stream.Upstream != nil {
+		status = stream.Upstream.StatusCode
+		for _, key := range []string{"Content-Range", "Accept-Ranges", "Content-Length"} {
+			if value := stream.Upstream.Header.Get(key); value != "" {
+				w.Header().Set(key, value)
+			}
 		}
+	} else if stream.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(stream.ContentLength, 10))
 	}
-	w.WriteHeader(stream.Upstream.StatusCode)
+	w.WriteHeader(status)
 	_, _ = io.Copy(w, stream.Reader)
 }
 

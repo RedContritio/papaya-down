@@ -71,9 +71,14 @@ type App struct {
 	snapshots      *resolveSnapshotStore
 	probeSem       chan struct{}
 	creations      taskCreations
+	playback       *playbackGate
 	previewCacheMu sync.Mutex
 	previewCache   *diskCache
 	coverCache     *diskCache
+	hlsCache       *diskCache
+
+	liveMu       sync.Mutex
+	liveSessions map[string]*liveSession
 
 	bgMu      sync.Mutex
 	bgCtx     context.Context
@@ -97,8 +102,11 @@ func New(opts Options) *App {
 		pages:        newPageCache(128),
 		snapshots:    newResolveSnapshotStore(),
 		probeSem:     make(chan struct{}, maxConcurrentProbes),
+		playback:     newPlaybackGate(defaultPlaybackGrace),
 		previewCache: newDiskCache(maxPreviewCacheTotalBytes),
 		coverCache:   newDiskCache(maxCoverCacheTotalBytes),
+		hlsCache:     newDiskCache(int64(cp.Cache.HLSMaxGB) << 30),
+		liveSessions: make(map[string]*liveSession),
 	}
 	a.selfPath = filepath.Join(a.StateDir(), "selftest.json")
 	if opts.Tasks != nil {
@@ -137,6 +145,9 @@ func (a *App) Start(ctx context.Context) {
 		a.previewCache.Prune(a.previewCacheDir(), a.previewCacheTTL())
 		a.previewCacheMu.Unlock()
 		a.coverCache.Prune(a.coverCacheDir(), a.coverCacheTTL())
+		if a.hlsCacheMaxBytes() > 0 {
+			a.hlsCache.Prune(a.hlsCacheDir(), a.hlsCacheTTL())
+		}
 		a.selftestLoop(bgCtx)
 	}()
 }
@@ -157,6 +168,7 @@ func (a *App) Close() {
 	if cancel != nil {
 		cancel()
 	}
+	a.playback.Close()
 	a.bgWG.Wait()
 
 	a.bgMu.Lock()
@@ -224,9 +236,21 @@ func (a *App) OutDirAbs() string {
 	return cfg.OutDirAbs()
 }
 
-// TaskRunner 返回使用当前 App 配置的 Sink（默认 LocalSink）的下载执行器。
+// WaitPlaybackPriority 在在线播放拉片活跃期间阻塞后台下载，保证播放网络绝对优先。
+func (a *App) WaitPlaybackPriority(ctx context.Context) error {
+	if a == nil || a.playback == nil {
+		return ctx.Err()
+	}
+	return a.playback.Wait(ctx)
+}
+
+// TaskRunner 返回使用当前 App 配置的 Sink、播放优先级闸门与 HLS 共享缓存的下载执行器。
 func (a *App) TaskRunner() task.Runner {
-	return TaskRunnerWithSink(a.opts.Client, a.opts.Tasks, a.OutDirAbs, a.opts.Sink)
+	return TaskRunnerWithOptions(a.opts.Client, a.opts.Tasks, a.OutDirAbs, TaskRunnerOptions{
+		Sink:         a.opts.Sink,
+		WaitPriority: a.WaitPlaybackPriority,
+		ReadCache:    a.ReadHLSCache,
+	})
 }
 
 // MaxTasks 返回当前允许的最大同时下载任务数。
@@ -389,7 +413,20 @@ func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (Bootstra
 	if next.Cache.PageTTLMinutes <= 0 {
 		a.pages.Clear()
 	}
+	hlsMaxBytes := int64(next.Cache.HLSMaxGB) << 30
+	hlsDir := filepath.Join(next.CacheDir(a.StateDir()), "hls")
+	hlsTTL := time.Duration(next.Cache.HLSTTLDays) * 24 * time.Hour
+	if a.hlsCache != nil {
+		a.hlsCache.SetMaxBytes(hlsMaxBytes)
+	}
 	a.cfgMu.Unlock()
+	if a.hlsCache != nil {
+		if hlsMaxBytes <= 0 {
+			_ = a.hlsCache.Clear(hlsDir)
+		} else {
+			go a.hlsCache.Prune(hlsDir, hlsTTL)
+		}
+	}
 	if a.opts.Tasks != nil {
 		a.opts.Tasks.Pump()
 	}

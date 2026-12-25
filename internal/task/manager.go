@@ -86,10 +86,11 @@ type Task struct {
 	// Media 是 resolve 结果的快照（JSON 原样保存），重启后续传/重试不再重新解析。
 	Media       json.RawMessage `json:"media,omitempty"`
 	Meta        map[string]any  `json:"-"`
-	finishedRun chan struct{}
-	removing    bool
-	yielding    bool
-	userPaused  bool
+	finishedRun  chan struct{}
+	removing     bool
+	yielding     bool
+	userPaused   bool
+	slotReleased bool
 }
 
 // Progress 是下载器上报的一次进度快照。
@@ -495,12 +496,12 @@ func (m *Manager) Prioritize(id string) error {
 	} else {
 		m.rev++
 	}
-	t.Message = "已置顶"
+	t.Message = "排队中"
 
 	maxLimit := max(1, m.limit())
 	var running []*Task
 	for _, cur := range m.tasks {
-		if cur.Status == StatusRunning && !cur.removing && !cur.yielding && m.cancels[cur.ID] != nil {
+		if cur.Status == StatusRunning && !cur.removing && !cur.yielding && !cur.slotReleased && m.cancels[cur.ID] != nil {
 			running = append(running, cur)
 		}
 	}
@@ -513,7 +514,7 @@ func (m *Manager) Prioritize(id string) error {
 				continue
 			}
 			victim.yielding = true
-			victim.Message = "让位排队中…"
+			victim.Message = "排队中"
 			m.rev++
 			m.cancels[victim.ID]()
 			break
@@ -528,7 +529,7 @@ func (m *Manager) retryLocked(t *Task) {
 	t.Status = StatusQueued
 	t.Phase = "queued"
 	t.AutoResume = false
-	t.Message = "已重新排队"
+	t.Message = "排队中"
 	t.Error = ""
 	t.Speed = 0
 	t.ETA = 0
@@ -663,7 +664,7 @@ func (m *Manager) ResumePaused() int {
 		t.Status = StatusQueued
 		t.Phase = "queued"
 		t.AutoResume = false
-		t.Message = "启动自动续传"
+		t.Message = "排队中"
 		t.Error = ""
 		t.Speed = 0
 		t.ETA = 0
@@ -690,9 +691,21 @@ func (m *Manager) Update(id string, fn func(*Task)) {
 	m.mu.Unlock()
 }
 
+func isPostDownloadPhase(phase string) bool {
+	switch phase {
+	case "finalize", "remux", "transcode", "meta":
+		return true
+	default:
+		return false
+	}
+}
+
 // Report 更新进度字段；Total==0 且非 incomplete 阶段（如 probe/finalize/remux）保留已有段数与字节数。
+// 当任务进入封装/转码/写元数据等纯本地后处理阶段时，立即释放下载并发额度并触发 Pump。
 func (m *Manager) Report(id string, p Progress) {
-	m.Update(id, func(t *Task) {
+	released := false
+	m.mu.Lock()
+	if t, ok := m.tasks[id]; ok {
 		if p.Phase != "" {
 			t.Phase = p.Phase
 		}
@@ -710,7 +723,19 @@ func (m *Manager) Report(id string, p Progress) {
 		if p.Out != "" {
 			t.Out = p.Out
 		}
-	})
+		if t.Status == StatusRunning && !t.slotReleased && isPostDownloadPhase(p.Phase) {
+			t.slotReleased = true
+			if m.activeRunners > 0 {
+				m.activeRunners--
+			}
+			released = true
+		}
+		m.rev++
+	}
+	m.mu.Unlock()
+	if released {
+		m.Pump()
+	}
 }
 
 // Pump 按 max_tasks 把排队任务放出去。
@@ -748,6 +773,7 @@ func (m *Manager) Pump() {
 		t.Message = "开始下载"
 		t.yielding = false
 		t.userPaused = false
+		t.slotReleased = false
 		m.cancels[t.ID] = cancel
 		t.finishedRun = make(chan struct{})
 		m.rev++
@@ -787,7 +813,7 @@ func (m *Manager) execute(ctx context.Context, t *Task, runner Runner) {
 			cur.Status = StatusQueued
 			cur.Phase = "queued"
 			cur.AutoResume = false
-			cur.Message = "已让位排队"
+			cur.Message = "排队中"
 			cur.Error = ""
 			cur.Speed = 0
 			cur.ETA = 0
@@ -851,7 +877,10 @@ func (m *Manager) execute(ctx context.Context, t *Task, runner Runner) {
 	t.yielding = false
 	t.userPaused = false
 	t.finishedRun = nil
-	m.activeRunners--
+	if !t.slotReleased {
+		m.activeRunners--
+	}
+	t.slotReleased = false
 	close(finished)
 	m.mu.Unlock()
 	m.Pump()
