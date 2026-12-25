@@ -1,9 +1,9 @@
 import { getCurrentScope, onScopeDispose, ref, watch } from 'vue'
-import { showToast } from 'vant'
 import { api } from '../api'
 import { t } from '../i18n/index.js'
 import { normalizeKind, searchModes } from '../utils/bookmarks'
 import { extractUrls, httpUrl } from '../utils/links'
+import { notify } from '../utils/notify'
 import { clampPrefetchPages, computePrefetchPages } from '../utils/searchPrefetch'
 
 export function useSearch({
@@ -258,7 +258,7 @@ export function useSearch({
       return
     }
     if (!group.value) {
-      showToast(t('search.selectGroup'))
+      notify(t('search.selectGroup'))
       return
     }
     const controller = new AbortController()

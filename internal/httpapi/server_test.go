@@ -1393,6 +1393,49 @@ func TestBatchTaskRoutes(t *testing.T) {
 	}
 }
 
+func TestPauseAllAndResumeAllRoutes(t *testing.T) {
+	srv, mgr := newTestServer(t, "", "")
+	handler := srv.Handler(false)
+	mgr.Add(&task.Task{ID: "q1", Status: task.StatusQueued, Phase: "queued"})
+	mgr.Add(&task.Task{ID: "q2", Status: task.StatusQueued, Phase: "queued"})
+	mgr.Add(&task.Task{ID: "e1", Status: task.StatusError, Phase: "error"})
+	mgr.Add(&task.Task{ID: "d1", Status: task.StatusDone, Phase: "done"})
+
+	postCount := func(action string, want int) {
+		t.Helper()
+		w := serveRequest(t, handler, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/"+action, nil), http.StatusOK)
+		var resp struct {
+			Count int `json:"count"`
+		}
+		decodeResponse(t, w, &resp)
+		if resp.Count != want {
+			t.Fatalf("%s count = %d, want %d", action, resp.Count, want)
+		}
+	}
+
+	postCount("pause-all", 2)
+	postCount("pause-all", 0)
+	for _, id := range []string{"q1", "q2"} {
+		if job, ok := mgr.Get(id); !ok || job.Status != task.StatusPaused || job.AutoResume {
+			t.Fatalf("after pause-all %s = %+v", id, job)
+		}
+	}
+	if job, _ := mgr.Get("e1"); job.Status != task.StatusError {
+		t.Fatalf("error task should stay error after pause-all: %+v", job)
+	}
+
+	postCount("resume-all", 2)
+	postCount("resume-all", 0)
+	for _, id := range []string{"q1", "q2"} {
+		if job, ok := mgr.Get(id); !ok || job.Status != task.StatusQueued {
+			t.Fatalf("after resume-all %s = %+v", id, job)
+		}
+	}
+	if job, _ := mgr.Get("e1"); job.Status != task.StatusError {
+		t.Fatalf("error task should stay error after resume-all: %+v", job)
+	}
+}
+
 func TestPrioritizeTaskRoute(t *testing.T) {
 	srv, mgr := newTestServer(t, "", "")
 	handler := srv.Handler(false)

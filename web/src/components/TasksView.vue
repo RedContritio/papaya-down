@@ -9,6 +9,10 @@
         </button>
       </div>
       <div class="feature-actions">
+        <van-button v-if="pausableTasks.length || pausingAll" size="small" plain :loading="pausingAll"
+          :disabled="resumingAll" @click="emit('pause-all')">{{ t('tasks.pauseAll') }}</van-button>
+        <van-button v-if="pausedTasks.length || resumingAll" size="small" plain :loading="resumingAll"
+          :disabled="pausingAll" @click="emit('resume-all')">{{ t('tasks.resumeAll') }}</van-button>
         <van-button v-if="errorTasks.length || retrying" size="small" plain :loading="retrying"
           @click="emit('retry-failed')">{{ t('tasks.retryFailed') }}</van-button>
         <van-button v-if="visibleTasks.length" size="small" plain @click="enterSelect">{{ t('tasks.select') }}</van-button>
@@ -70,16 +74,29 @@
                     <span v-if="task.quality">{{ task.quality }}</span>
                     <span v-if="(task.size || task.bytes) > 0">{{ fmtBytes(task.size || task.bytes) }}</span>
                   </div>
-                  <button v-if="task.url && !selecting" type="button" class="task-fav-btn"
-                    :class="{ active: isFavorite(task) }"
-                    :aria-label="t(isFavorite(task) ? 'tasks.unfavoriteItemAria' : 'tasks.favoriteItemAria', { name: task.title || task.slug || task.url })"
-                    :aria-pressed="isFavorite(task)" :disabled="isFavoritePending(task)"
-                    @click.stop="emit('toggle-favorite', task)">
-                    <svg viewBox="0 0 24 24" width="15" height="15" :fill="isFavorite(task) ? 'currentColor' : 'none'"
-                      stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false">
-                      <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z" />
-                    </svg>
-                  </button>
+                  <div v-if="!selecting" class="task-head-actions">
+                    <button v-if="task.url" type="button" class="task-fav-btn"
+                      :class="{ active: isFavorite(task) }"
+                      :aria-label="t(isFavorite(task) ? 'tasks.unfavoriteItemAria' : 'tasks.favoriteItemAria', { name: task.title || task.slug || task.url })"
+                      :aria-pressed="isFavorite(task)" :disabled="isFavoritePending(task)"
+                      @click.stop="emit('toggle-favorite', task)">
+                      <svg viewBox="0 0 24 24" width="15" height="15" :fill="isFavorite(task) ? 'currentColor' : 'none'"
+                        stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                        <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z" />
+                      </svg>
+                    </button>
+                    <button type="button" class="task-fav-btn task-more-btn"
+                      :class="{ open: menuTask?.id === task.id }"
+                      :aria-label="t('tasks.more')" :aria-expanded="menuTask?.id === task.id"
+                      aria-haspopup="menu" :disabled="pendingTasks.has(task.id)"
+                      @click.stop="toggleTaskMenu(task, $event)">
+                      <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true" focusable="false">
+                        <circle cx="5" cy="12" r="1.8" />
+                        <circle cx="12" cy="12" r="1.8" />
+                        <circle cx="19" cy="12" r="1.8" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
                 <h3 class="task-active-title">
                   <button type="button" class="task-title-link" @click="selecting ? null : openTaskDetail(task)">
@@ -150,14 +167,25 @@
               </button>
               <div class="card-meta" @click="selecting ? null : openTaskDetail(task)">
                 <span class="card-code">{{ task.code || '' }}</span>
-                <div v-if="task.url && !selecting" class="card-meta-actions">
-                  <button type="button" class="favorite-toggle card-favorite"
+                <div v-if="!selecting" class="card-meta-actions">
+                  <button v-if="task.url" type="button" class="favorite-toggle card-favorite"
                     :aria-label="t(isFavorite(task) ? 'tasks.unfavoriteItemAria' : 'tasks.favoriteItemAria', { name: task.title || task.slug || task.url })"
                     :aria-pressed="isFavorite(task)" :disabled="isFavoritePending(task)"
                     @click.stop="emit('toggle-favorite', task)">
                     <svg viewBox="0 0 24 24" width="15" height="15" :fill="isFavorite(task) ? 'currentColor' : 'none'"
                       stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true" focusable="false">
                       <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z" />
+                    </svg>
+                  </button>
+                  <button type="button" class="card-more-btn"
+                    :class="{ open: menuTask?.id === task.id }"
+                    :aria-label="t('tasks.more')" :aria-expanded="menuTask?.id === task.id"
+                    aria-haspopup="menu" :disabled="pendingTasks.has(task.id)"
+                    @click.stop="toggleTaskMenu(task, $event)">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true" focusable="false">
+                      <circle cx="5" cy="12" r="1.8" />
+                      <circle cx="12" cy="12" r="1.8" />
+                      <circle cx="19" cy="12" r="1.8" />
                     </svg>
                   </button>
                 </div>
@@ -184,6 +212,16 @@
           @click="runBatchDelete">{{ t('tasks.delete') }}</van-button>
       </div>
     </div>
+    <Teleport to="body">
+      <div v-if="menuTask" ref="menuEl" class="task-action-menu" role="menu" :style="menuStyle" @click.stop>
+        <button v-if="menuTask.url" type="button" class="task-action-menu-item" role="menuitem" @click="runMenuDetail">
+          {{ t('tasks.detail') }}
+        </button>
+        <button type="button" class="task-action-menu-item is-danger" role="menuitem" @click="runMenuDelete">
+          {{ t('tasks.delete') }}
+        </button>
+      </div>
+    </Teleport>
   </section>
 </template>
 
@@ -194,9 +232,9 @@ import { t, useI18n, translateServerMessage } from '../i18n/index.js'
 import { canonicalUrl, coverUrl, fmtBytes, fmtEta, fmtSpeed, hideImg, taskPct, taskTimeGroup } from '../utils/format'
 
 const { isEn } = useI18n()
-const props = defineProps(['tasks', 'pendingTasks', 'retrying', 'favoriteUrls', 'pendingFavorites'])
-const emit = defineEmits(['detail', 'play', 'cancel', 'retry', 'prioritize', 'toggle-favorite', 'retry-failed',
-  'batch-cancel', 'batch-retry', 'batch-delete'])
+const props = defineProps(['tasks', 'pendingTasks', 'retrying', 'pausingAll', 'resumingAll', 'favoriteUrls', 'pendingFavorites'])
+const emit = defineEmits(['detail', 'play', 'cancel', 'retry', 'prioritize', 'delete', 'toggle-favorite', 'retry-failed',
+  'pause-all', 'resume-all', 'batch-cancel', 'batch-retry', 'batch-delete'])
 const filters = computed(() => [['all', t('tasks.tabAll')], ['active', t('tasks.tabActive')], ['done', t('tasks.tabDone')]])
 const resumableStatuses = ['paused', 'error']
 const statusKeys = {
@@ -270,7 +308,53 @@ const selectedIds = ref(new Set())
 const groupStates = ref(new Map())
 const coverFallback = ref(new Map())
 const rowSize = ref(4)
+const menuTask = ref(null)
+const menuStyle = ref({})
+const menuEl = ref(null)
 const statusPriority = { running: 0, queued: 1, done: 3 }
+
+function closeTaskMenu() {
+  menuTask.value = null
+}
+
+function toggleTaskMenu(task, event) {
+  if (menuTask.value?.id === task.id) {
+    closeTaskMenu()
+    return
+  }
+  const rect = event.currentTarget.getBoundingClientRect()
+  const menuHeight = task.url ? 84 : 44
+  const openUp = rect.bottom + menuHeight + 12 > window.innerHeight && rect.top - menuHeight - 8 > 0
+  const right = Math.max(8, window.innerWidth - rect.right)
+  menuStyle.value = openUp
+    ? { bottom: `${window.innerHeight - rect.top + 4}px`, right: `${right}px` }
+    : { top: `${rect.bottom + 4}px`, right: `${right}px` }
+  menuTask.value = task
+}
+
+function runMenuDetail() {
+  const target = menuTask.value
+  closeTaskMenu()
+  if (target) openTaskDetail(target)
+}
+
+function runMenuDelete() {
+  const target = menuTask.value
+  closeTaskMenu()
+  if (target) emit('delete', target)
+}
+
+function onGlobalPointerDown(event) {
+  if (!menuTask.value) return
+  if (menuEl.value?.contains(event.target) || event.target?.closest?.('.task-more-btn, .card-more-btn')) return
+  closeTaskMenu()
+}
+
+function onGlobalKeyDown(event) {
+  if (event.key === 'Escape' && menuTask.value) {
+    closeTaskMenu()
+  }
+}
 
 const wideGridQuery = '(min-width: 640px), (orientation: landscape) and (min-width: 540px)'
 let wideMql = null
@@ -283,9 +367,17 @@ onMounted(() => {
     syncRowSize()
     wideMql.addEventListener?.('change', syncRowSize)
   }
+  window.addEventListener('pointerdown', onGlobalPointerDown)
+  window.addEventListener('scroll', closeTaskMenu, true)
+  window.addEventListener('resize', closeTaskMenu)
+  window.addEventListener('keydown', onGlobalKeyDown)
 })
 onBeforeUnmount(() => {
   wideMql?.removeEventListener?.('change', syncRowSize)
+  window.removeEventListener('pointerdown', onGlobalPointerDown)
+  window.removeEventListener('scroll', closeTaskMenu, true)
+  window.removeEventListener('resize', closeTaskMenu)
+  window.removeEventListener('keydown', onGlobalKeyDown)
 })
 
 function taskTimeMs(value) {
@@ -310,6 +402,8 @@ function compareTasks(a, b) {
   return String(a.id || '').localeCompare(String(b.id || ''))
 }
 const sortedTasks = computed(() => [...props.tasks].sort(compareTasks))
+const pausableTasks = computed(() => sortedTasks.value.filter(task => task.status === 'running' || task.status === 'queued'))
+const pausedTasks = computed(() => sortedTasks.value.filter(task => task.status === 'paused'))
 const errorTasks = computed(() => sortedTasks.value.filter(task => task.status === 'error'))
 const taskGroups = computed(() => ({
   active: sortedTasks.value.filter(task => task.status !== 'done'),
@@ -429,6 +523,7 @@ watch(filter, () => {
 })
 
 function enterSelect() {
+  closeTaskMenu()
   selecting.value = true
   selectedIds.value = new Set()
 }

@@ -177,12 +177,12 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { showFailToast, showSuccessToast } from 'vant'
 import { hlsPlaylistUrl, url } from '../api'
 import { copyPath } from '../host'
 import { t, translateServerMessage, useI18n } from '../i18n/index.js'
 import { bookmarkKey, bookmarkKinds, findBookmark, seriesPrefix } from '../utils/bookmarks'
 import { canonicalUrl, coverUrl, findTaskForMedia, fmtBytes, fmtEta, fmtSpeed, hideImg, playableVariant, taskPct, uniqueVariants } from '../utils/format'
+import { notify, notifyError } from '../utils/notify'
 
 const { locale } = useI18n()
 const kindLabel = kind => Object.hasOwn(bookmarkKinds, kind) ? t(`search.kind.${kind}`) : kind
@@ -224,8 +224,8 @@ function onStreamClick(id) {
 
 async function copyCode() {
   const value = code.value
-  if (await copyPath(value)) showSuccessToast(t('detail.copied', { value }))
-  else showFailToast(t('detail.copyFailed'))
+  if (await copyPath(value)) notify(t('detail.copied', { value }))
+  else notifyError(t('detail.copyFailed'))
 }
 
 function visibleEntries({ kind, entries }) {

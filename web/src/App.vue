@@ -68,9 +68,11 @@
         @search="tab = 'search'"
         @detail="openDetail" @toggle-favorite="toggleFavorite" @quick-search="quickSearch" @remove-bookmark="removeBookmark" />
       <TasksView v-show="tab === 'tasks'" :tasks="tasks" :pending-tasks="pendingTasks" :retrying="retryingFailed"
+        :pausing-all="pausingAll" :resuming-all="resumingAll"
         :favorite-urls="favoriteUrls" :pending-favorites="pendingFavorites"
         @detail="openDetail" @play="playTask" @cancel="cancelTask" @retry="retryTask" @prioritize="prioritizeTask"
-        @toggle-favorite="toggleFavorite" @retry-failed="retryAllFailed"
+        @delete="deleteTask" @toggle-favorite="toggleFavorite" @retry-failed="retryAllFailed"
+        @pause-all="pauseAll" @resume-all="resumeAll"
         @batch-cancel="batchCancelTasks" @batch-retry="batchRetryTasks" @batch-delete="batchDeleteTasks" />
       <SitesView v-show="tab === 'sites'" ref="sitesView" :sites-data="sites ?? boot"
         :active="authenticated && tab === 'sites'" :toast-error="toastError" />
@@ -106,17 +108,11 @@
     <BatchLinksPopup v-model="batchOpen" :default-quality="boot?.settings?.download?.quality"
       :creating="creating" :submit-batch="submitBatch" :sites="(sites ?? boot)?.sites || []" />
 
-    <van-popup :show="Boolean(deleteChoice)" teleport="body" round class="host-popup" aria-modal="true" aria-labelledby="delete-task-title"
-      @update:show="deleteChoice = null" @opened="deleteCancel?.$el?.focus()" @closed="restoreDeleteFocus"
-      @keydown.tab="trapDeleteFocus" @keydown.esc.prevent="deleteChoice = null">
-      <h3 id="delete-task-title">{{ t('deleteTask.title') }}</h3>
-      <p class="delete-task-name">{{ deleteChoiceLabel }}</p>
-      <div class="delete-options">
-        <van-button plain block @click="confirmDelete(false)">{{ t('deleteTask.removeOnly') }}</van-button>
-        <van-button v-if="allowDeleteFiles" type="danger" block @click="confirmDelete(true)">{{ t('deleteTask.deleteFiles') }}</van-button>
-        <van-button ref="deleteCancel" plain block @click="deleteChoice = null">{{ t('common.cancel') }}</van-button>
-      </div>
-    </van-popup>
+    <ConfirmPopup :show="Boolean(deleteChoice)" :title="t('deleteTask.title')" :message="deleteChoiceLabel"
+      :confirm-text="t('tasks.delete')" danger
+      :checkbox-label="allowDeleteFiles ? t('deleteTask.alsoDeleteFiles') : ''"
+      v-model:checked="deleteFilesChecked"
+      @cancel="deleteChoice = null" @confirm="confirmDelete(allowDeleteFiles && deleteFilesChecked)" />
 
     <van-popup v-model:show="ffmpegHelpOpen" teleport="body" round class="host-popup" aria-modal="true" aria-labelledby="ffmpeg-help-title">
       <h3 id="ffmpeg-help-title">FFmpeg</h3>
@@ -174,20 +170,20 @@
 
 <script setup>
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
-import { showToast, showSuccessToast, showConfirmDialog } from 'vant'
 import { api, taskCoverUrl } from './api'
 import { useBookmarkMutations, useFavoriteMutations, useHistoryMutations, usePapayaDown } from './composables/usePapayaDown'
 import { stopAllCardPreviews } from './composables/useCardPreview'
 import { useDetail } from './composables/useDetail'
 import { useSearch } from './composables/useSearch'
-import { bookmarkKey, bookmarkKinds, findBookmark, normalizeKind } from './utils/bookmarks'
-import { usePopupFocus } from './composables/usePopupFocus'
+import { bookmarkKey, findBookmark, normalizeKind } from './utils/bookmarks'
 import { consumeAddLink, stripTokenParam } from './utils/links'
 import { canonicalUrl, coverUrl } from './utils/format'
+import { notify, notifyError } from './utils/notify'
 import { detectHost, setServerChannel, handleAuthCallback, canInstallFFmpeg, installFFmpeg, openMediaFile, copyPath } from './host'
 import { useI18n } from './i18n/index.js'
 
 import BatchLinksPopup from './components/BatchLinksPopup.vue'
+import ConfirmPopup from './components/ConfirmPopup.vue'
 import SearchView from './components/SearchView.vue'
 import FavoritesView from './components/FavoritesView.vue'
 import DetailView from './components/DetailView.vue'
@@ -216,19 +212,20 @@ watch(tab, async (next, prev) => {
 const authenticated = ref(false)
 const {
   boot, bookmarks, favorites, history, invalidateHistory, sites, taskData, tasks, creating, createTasks, checkSession,
-  retryFailedTasks, batchTasks: batchTasksRequest,
+  retryFailedTasks, pauseAllTasks, resumeAllTasks, batchTasks: batchTasksRequest,
   cancelTask: cancelTaskRequest, retryTask: retryTaskRequest, prioritizeTask: prioritizeTaskRequest, deleteTask: deleteTaskRequest,
 } = usePapayaDown(authenticated)
 const { addBookmark, deleteBookmark } = useBookmarkMutations()
 const { isPending: retryingFailed, mutateAsync: retryFailed } = retryFailedTasks
+const { isPending: pausingAll, mutateAsync: pauseAllRequest } = pauseAllTasks
+const { isPending: resumingAll, mutateAsync: resumeAllRequest } = resumeAllTasks
 const batchOpen = ref(false)
 const deleteChoice = ref(null)
+const deleteFilesChecked = ref(false)
 const deleteChoiceLabel = computed(() => {
   if (Array.isArray(deleteChoice.value)) return t('deleteTask.selectedCount', { n: deleteChoice.value.length })
-  return deleteChoice.value?.title || deleteChoice.value?.slug || ''
+  return deleteChoice.value?.title || deleteChoice.value?.slug || deleteChoice.value?.url || ''
 })
-const deleteCancel = ref(null)
-const { restoreFocus: restoreDeleteFocus, trapFocus: trapDeleteFocus } = usePopupFocus(() => Boolean(deleteChoice.value))
 const allowDeleteFiles = computed(() => boot.value?.settings?.download?.allow_delete_files === true)
 const { addFavorite, deleteFavorite } = useFavoriteMutations()
 const { deleteHistory, clearHistory } = useHistoryMutations()
@@ -292,7 +289,7 @@ const siteGroupByProvider = computed(() => new Map(((sites.value ?? boot.value)?
 function toastError(e) {
   if (e?.code !== 'auth') {
     const raw = typeof e === 'string' ? e : (e?.message || String(e))
-    showToast({ message: translateServerMessage(raw), position: 'bottom' })
+    notifyError(translateServerMessage(raw))
   }
 }
 
@@ -302,7 +299,7 @@ function showCreatedTasks(r) {
   if (r.skipped?.length) parts.push(t('toast.tasksSkipped', { n: r.skipped.length }))
   if (r.failed?.length) parts.push(t('toast.tasksFailed', { n: r.failed.length, msg: translateServerMessage(r.failed[0].message) }))
   if (r.remaining?.length) parts.push(t('toast.tasksRemaining', { n: r.remaining.length }))
-  showToast(parts.join(t('common.listSep')) || t('toast.tasksNone'))
+  notify(parts.join(t('common.listSep')) || t('toast.tasksNone'))
 }
 
 let searchApi
@@ -343,13 +340,12 @@ const {
   getLastSearchGroup, startSearch, changeSearchSort, changeSearchFilter, changeSearchPage, resetSearch, quickSearch,
 } = searchApi
 
-async function runBookmarkAction(query, group, kind, action, message) {
+async function runBookmarkAction(query, group, kind, action) {
   const key = bookmarkKey(query, group, kind)
   if (pendingBookmarks.value.has(key)) return
   pendingBookmarks.value.add(key)
   try {
     await action()
-    showSuccessToast(message)
   } catch (e) {
     toastError(e)
   } finally {
@@ -358,15 +354,14 @@ async function runBookmarkAction(query, group, kind, action, message) {
 }
 
 function removeBookmark(bookmark) {
-  return runBookmarkAction(bookmark.query, bookmark.group, bookmark.kind, () => deleteBookmark(bookmark.id), t('toast.unfavorited'))
+  return runBookmarkAction(bookmark.query, bookmark.group, bookmark.kind, () => deleteBookmark(bookmark.id))
 }
 
 function toggleBookmark({ query, kind: requestedKind, group: bookmarkGroup = group.value, addOnly = false }) {
   const kind = normalizeKind(requestedKind)
   const saved = findBookmark(bookmarks.value, query, bookmarkGroup, kind)
   if (saved) return addOnly ? undefined : removeBookmark(saved)
-  return runBookmarkAction(query, bookmarkGroup, kind, () => addBookmark({ query, kind, group: bookmarkGroup || undefined }),
-    t('toast.bookmarked', { kind: bookmarkKinds[kind], query }))
+  return runBookmarkAction(query, bookmarkGroup, kind, () => addBookmark({ query, kind, group: bookmarkGroup || undefined }))
 }
 
 async function toggleFavorite(media, key = canonicalUrl(media.url)) {
@@ -381,7 +376,6 @@ async function toggleFavorite(media, key = canonicalUrl(media.url)) {
       const resolvedGroup = itemGroup || siteGroupByProvider.value.get(provider) || ''
       await addFavorite({ url, provider, group: resolvedGroup, slug, code, version, title, cover, preview, duration, site })
     }
-    showSuccessToast(saved ? t('toast.unfavorited') : t('toast.favorited'))
   } catch (e) {
     toastError(e)
   } finally {
@@ -405,12 +399,11 @@ function toggleDetailFavorite() {
   }, detailFavoriteKey.value)
 }
 
-async function runHistoryAction(action, message) {
+async function runHistoryAction(action) {
   if (historyPending.value) return
   historyPending.value = true
   try {
     await action()
-    if (message) showSuccessToast(message)
   } catch (e) {
     toastError(e)
   } finally {
@@ -423,7 +416,7 @@ function removeHistory(id) {
 }
 
 function clearSearchHistory() {
-  return runHistoryAction(clearHistory, t('toast.historyCleared'))
+  return runHistoryAction(clearHistory)
 }
 
 function showAuthPrompt() {
@@ -501,12 +494,11 @@ async function submitBatch(payload, { toast = true } = {}) {
   }
 }
 
-async function runTaskAction(task, action, request, message) {
+async function runTaskAction(task, action, request) {
   if (pendingTasks.value.has(task.id)) return
   pendingTasks.value.set(task.id, action)
   try {
     await request()
-    showSuccessToast(message)
   } catch (e) {
     if (e !== 'cancel') toastError(e)
   } finally {
@@ -515,44 +507,38 @@ async function runTaskAction(task, action, request, message) {
 }
 
 function cancelTask(task) {
-  return runTaskAction(task, 'cancel', () => cancelTaskRequest(task.id), t('toast.paused'))
+  return runTaskAction(task, 'cancel', () => cancelTaskRequest(task.id))
 }
 
 function retryTask(task) {
-  return runTaskAction(task, 'retry', () => retryTaskRequest(task.id), task.status === 'error' ? t('toast.retried') : t('toast.resumed'))
+  return runTaskAction(task, 'retry', () => retryTaskRequest(task.id))
 }
 
 function prioritizeTask(task) {
-  return runTaskAction(task, 'prioritize', () => prioritizeTaskRequest(task.id), t('toast.prioritized'))
+  return runTaskAction(task, 'prioritize', () => prioritizeTaskRequest(task.id))
 }
 
 function deleteTask(task) {
-  if (allowDeleteFiles.value) {
-    deleteChoice.value = task
-    return
-  }
-  return runTaskAction(task, 'delete', async () => {
-    await showConfirmDialog({ title: t('deleteTask.title'), message: t('deleteTask.confirmSingle', { name: task.title || task.slug }) })
-    await deleteTaskRequest({ id: task.id })
-  }, t('toast.taskRemoved'))
+  if (!task || pendingTasks.value.has(task.id)) return
+  deleteFilesChecked.value = false
+  deleteChoice.value = task
 }
+
 function confirmDelete(deleteFiles) {
   const target = deleteChoice.value
   deleteChoice.value = null
+  deleteFilesChecked.value = false
   if (!target || (deleteFiles && !allowDeleteFiles.value)) return
   if (Array.isArray(target)) {
-    return runBatchTasks(target.map(item => item.id), 'delete', deleteFiles,
-      count => deleteFiles ? t('toast.batchDeletedFiles', { n: count }) : t('toast.batchRemoved', { n: count }))
+    return runBatchTasks(target.map(item => item.id), 'delete', deleteFiles)
   }
-  return runTaskAction(target, 'delete', () => deleteTaskRequest({ id: target.id, deleteFiles }),
-    deleteFiles ? t('toast.deletedFiles') : t('toast.removedFromList'))
+  return runTaskAction(target, 'delete', () => deleteTaskRequest({ id: target.id, deleteFiles }))
 }
 
-async function runBatchTasks(ids, action, deleteFiles, message) {
+async function runBatchTasks(ids, action, deleteFiles) {
   if (!ids.length) return
   try {
     const r = await batchTasksRequest({ action, ids, delete_files: Boolean(deleteFiles) })
-    if (r.count) showSuccessToast(message(r.count))
     if (r.failed?.length) toastError(r.failed[0].message)
   } catch (e) {
     toastError(e)
@@ -560,38 +546,37 @@ async function runBatchTasks(ids, action, deleteFiles, message) {
 }
 
 function batchCancelTasks(ids) {
-  return runBatchTasks(ids, 'cancel', false, count => t('toast.batchPaused', { n: count }))
+  return runBatchTasks(ids, 'cancel', false)
 }
 
 function batchRetryTasks(ids) {
-  return runBatchTasks(ids, 'retry', false, count => t('toast.batchResumed', { n: count }))
+  return runBatchTasks(ids, 'retry', false)
 }
 
-async function batchDeleteTasks(selected) {
+function batchDeleteTasks(selected) {
   if (!selected.length) return
-  if (allowDeleteFiles.value) {
-    deleteChoice.value = selected
-    return
-  }
-  try {
-    await showConfirmDialog({ title: t('deleteTask.title'), message: t('deleteTask.confirmBatch', { n: selected.length }) })
-    await runBatchTasks(selected.map(item => item.id), 'delete', false, count => t('toast.batchRemoved', { n: count }))
-  } catch (e) {
-    if (e !== 'cancel') toastError(e)
-  }
+  deleteFilesChecked.value = false
+  deleteChoice.value = selected
 }
 
-async function runBatchTaskAction(request, message) {
+async function runBatchTaskAction(request) {
   try {
-    const { count } = await request()
-    showSuccessToast(message(count))
+    await request()
   } catch (error) {
     toastError(error)
   }
 }
 
 function retryAllFailed() {
-  if (!retryingFailed.value) return runBatchTaskAction(retryFailed, count => t('toast.batchRetried', { n: count }))
+  if (!retryingFailed.value) return runBatchTaskAction(retryFailed)
+}
+
+function pauseAll() {
+  if (!pausingAll.value) return runBatchTaskAction(pauseAllRequest)
+}
+
+function resumeAll() {
+  if (!resumingAll.value) return runBatchTaskAction(resumeAllRequest)
 }
 
 async function playTask(task) {
@@ -624,8 +609,8 @@ function openFFmpegHelp() {
 }
 
 async function copyFFmpegText(value) {
-  if (await copyPath(value)) showSuccessToast(t('toast.copied'))
-  else showToast(t('toast.copyFailed'))
+  if (await copyPath(value)) notify(t('toast.copied'))
+  else notifyError(t('toast.copyFailed'))
 }
 
 async function recheckFFmpeg() {
@@ -635,9 +620,9 @@ async function recheckFFmpeg() {
     const data = await checkSession()
     if (data?.ffmpeg?.found) {
       ffmpegHelpOpen.value = false
-      showSuccessToast(t('ffmpeg.ready'))
+      notify(t('ffmpeg.ready'))
     } else {
-      showToast(t('ffmpeg.stillMissing'))
+      notify(t('ffmpeg.stillMissing'))
     }
   } catch (e) {
     toastError(e)
@@ -665,7 +650,7 @@ async function runHostFFmpegInstall() {
       const data = await checkSession()
       if (data?.ffmpeg?.found) {
         ffmpegHelpOpen.value = false
-        showSuccessToast(t('ffmpeg.ready'))
+        notify(t('ffmpeg.ready'))
       } else {
         ffmpegInstallStatus.value = t('ffmpeg.installedRecheck')
       }

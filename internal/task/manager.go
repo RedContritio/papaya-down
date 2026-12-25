@@ -547,6 +547,65 @@ func (m *Manager) RetryFailed() int {
 	return count
 }
 
+// PauseAll 原子暂停全部运行中与排队中任务（锁内先将 queued 全部标记为 paused，避免运行中任务退出时触发队首启动）。
+func (m *Manager) PauseAll() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	now := time.Now()
+	for _, t := range m.tasks {
+		if t.removing {
+			continue
+		}
+		switch t.Status {
+		case StatusQueued:
+			ts := now
+			t.Status = StatusPaused
+			t.Phase = "paused"
+			t.AutoResume = false
+			t.Message = "已暂停"
+			t.Speed = 0
+			t.ETA = 0
+			t.Finished = &ts
+			m.rev++
+			count++
+		case StatusRunning:
+			if t.userPaused {
+				continue
+			}
+			t.userPaused = true
+			t.AutoResume = false
+			t.Message = "正在暂停…"
+			if cancel, ok := m.cancels[t.ID]; ok {
+				cancel()
+			}
+			m.rev++
+			count++
+		}
+	}
+	return count
+}
+
+// ResumeAll 将全部已暂停任务重新排队并触发调度（不触碰 error 失败任务）。
+func (m *Manager) ResumeAll() int {
+	m.mu.Lock()
+	count := 0
+	if !m.stopping {
+		for _, t := range m.tasks {
+			if t.removing || t.Status != StatusPaused {
+				continue
+			}
+			m.retryLocked(t)
+			count++
+		}
+	}
+	m.mu.Unlock()
+	if count > 0 {
+		m.Pump()
+	}
+	return count
+}
+
 // ResumePaused 把因上次中断而暂停且保留 media 快照的任务重新排队并触发调度。
 func (m *Manager) ResumePaused() int {
 	m.mu.Lock()

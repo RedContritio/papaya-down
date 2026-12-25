@@ -560,6 +560,75 @@ func TestManagerPrioritize(t *testing.T) {
 	}
 }
 
+func TestManagerPauseAllAndResumeAll(t *testing.T) {
+	m := New(func() int { return 1 })
+	started := make(chan string, 8)
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		started <- tk.ID
+		<-ctx.Done()
+		return Result{Err: ctx.Err()}
+	})
+	defer m.Stop()
+
+	base := time.Now().Add(-time.Minute)
+	m.Add(&Task{ID: "r1", Created: base, Status: StatusQueued, Phase: "queued"})
+	m.Add(&Task{ID: "q1", Created: base.Add(time.Second), Status: StatusQueued, Phase: "queued"})
+	m.Add(&Task{ID: "q2", Created: base.Add(2 * time.Second), Status: StatusQueued, Phase: "queued"})
+	m.Add(&Task{ID: "err1", Created: base.Add(3 * time.Second), Status: StatusError, Phase: "error"})
+	m.Add(&Task{ID: "done1", Created: base.Add(4 * time.Second), Status: StatusDone, Phase: "done"})
+	m.Pump()
+
+	if id := awaitRunnerEvent(t, started); id != "r1" {
+		t.Fatalf("first started = %q, want r1", id)
+	}
+
+	// PauseAll pauses r1 + q1 + q2 atomically without letting q1/q2 start.
+	if n := m.PauseAll(); n != 3 {
+		t.Fatalf("PauseAll() = %d, want 3", n)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if tk, ok := m.Get("r1"); ok && tk.Status == StatusPaused {
+			break
+		}
+		if time.Now().After(deadline) {
+			requireTask(t, m, "r1", StatusPaused)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	requireTask(t, m, "q1", StatusPaused)
+	requireTask(t, m, "q2", StatusPaused)
+	requireTask(t, m, "err1", StatusError)
+	requireTask(t, m, "done1", StatusDone)
+	for _, id := range []string{"r1", "q1", "q2"} {
+		if tk, _ := m.Get(id); tk.AutoResume {
+			t.Fatalf("paused task %s should have AutoResume=false", id)
+		}
+	}
+	select {
+	case unexpected := <-started:
+		t.Fatalf("queued task %q unexpectedly started during PauseAll", unexpected)
+	default:
+	}
+
+	// PauseAll again when nothing is active is a no-op.
+	if n := m.PauseAll(); n != 0 {
+		t.Fatalf("second PauseAll() = %d, want 0", n)
+	}
+
+	// ResumeAll resumes only paused tasks (r1, q1, q2), leaving err1 and done1 untouched.
+	if n := m.ResumeAll(); n != 3 {
+		t.Fatalf("ResumeAll() = %d, want 3", n)
+	}
+	if id := awaitRunnerEvent(t, started); id != "r1" {
+		t.Fatalf("resumed first started = %q, want r1", id)
+	}
+	requireTask(t, m, "q1", StatusQueued)
+	requireTask(t, m, "q2", StatusQueued)
+	requireTask(t, m, "err1", StatusError)
+	requireTask(t, m, "done1", StatusDone)
+}
+
 func TestManagerLoadLegacyCanceledMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tasks.json")
 	raw := `{"version":1,"tasks":[

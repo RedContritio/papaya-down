@@ -41,6 +41,7 @@ import {
 const { locale } = useI18n()
 
 const AUTO_HIDE_MS = 1500
+const CLICK_DELAY_MS = 220
 const TAIL_MARGIN_SEC = 5
 const props = defineProps({
   show: Boolean,
@@ -174,6 +175,8 @@ function release() {
   persistProgress(current, true)
   clearHideTimer(current)
   if (current.tapTimer) clearTimeout(current.tapTimer)
+  if (current.clickTimer) clearTimeout(current.clickTimer)
+  current.cleanupClick?.()
   current.cleanupTouch?.()
   clearMediaSession()
   current.hls?.destroy()
@@ -200,6 +203,39 @@ function seekBy(current, deltaSec, noticeLabel = '') {
   current.art.seek = next
   const label = noticeLabel || (deltaSec >= 0 ? t('player.seekForward', { sec: Math.round(deltaSec) }) : t('player.seekBackward', { sec: Math.round(-deltaSec) }))
   current.art.notice.show = label
+}
+
+function bindDesktopClick(current, art, useWebFullscreen) {
+  const video = art.video
+  if (!video) return () => {}
+  const onVideoClick = e => {
+    if (!isActive(current)) return
+    e.stopImmediatePropagation()
+    if (art.setting.show) {
+      art.setting.show = false
+      return
+    }
+    if (current.clickTimer) {
+      clearTimeout(current.clickTimer)
+      current.clickTimer = null
+      art.emit('dblclick', e)
+      if (!art.isLock) {
+        if (useWebFullscreen) art.fullscreenWeb = !art.fullscreenWeb
+        else art.fullscreen = !art.fullscreen
+      }
+      return
+    }
+    art.controls.show = true
+    scheduleHide(current)
+    current.clickTimer = setTimeout(() => {
+      current.clickTimer = null
+      if (!isActive(current) || art.isLock) return
+      art.emit('click', e)
+      art.toggle()
+    }, CLICK_DELAY_MS)
+  }
+  video.addEventListener('click', onVideoClick, true)
+  return () => video.removeEventListener('click', onVideoClick, true)
 }
 
 function bindTouchGestures(current, art) {
@@ -332,7 +368,7 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     ended: false, hasStarted: false, userPaused: !autoplay,
     art: null, hls: null, networkRecovered: false, mediaRecovered: false,
     hideTimer: null, topbarHover: false, gestureActive: false, lastMoveAt: 0, lastSaveAt: 0,
-    brightness: 1, tapDelta: 0, tapDir: 0, tapTimer: null, cleanupTouch: null,
+    brightness: 1, tapDelta: 0, tapDir: 0, tapTimer: null, clickTimer: null, cleanupClick: null, cleanupTouch: null,
   }
   session = current
   loading.value = true
@@ -396,6 +432,7 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     art.video.defaultPlaybackRate = playbackRate
     art.video.playbackRate = playbackRate
     art.video.setAttribute('aria-label', displayTitle.value)
+    if (!isMobile) current.cleanupClick = bindDesktopClick(current, art, useWebFullscreen)
     current.cleanupTouch = bindTouchGestures(current, art)
     setupMediaSession(current)
 

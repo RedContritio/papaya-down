@@ -352,6 +352,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/tasks", s.handleTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks", s.handleCreateTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/retry-failed", s.handleRetryFailedTasks)
+	s.mux.HandleFunc("POST /api/v1/tasks/pause-all", s.handlePauseAllTasks)
+	s.mux.HandleFunc("POST /api/v1/tasks/resume-all", s.handleResumeAllTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/clear-done", s.handleClearDoneTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/rebuild", s.handleRebuildTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/batch", s.handleBatchTaskAction)

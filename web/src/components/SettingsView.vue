@@ -236,18 +236,22 @@
         </div>
       </div>
     </van-popup>
+    <ConfirmPopup :show="restoreConfirmOpen" :title="t('settings.restoreTitle')"
+      :message="t('settings.restoreConfirm')" :confirm-text="t('settings.restore')" danger
+      @cancel="restoreConfirmOpen = false" @confirm="confirmRestoreBackup" />
   </section>
 </template>
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useQueryClient } from '@tanstack/vue-query'
-import { showConfirmDialog, showFailToast, showSuccessToast, showToast } from 'vant'
 import { api, url } from '../api'
 import { useSaveSettings } from '../composables/usePapayaDown'
 import { canInstallFFmpeg, canOpenFolder, copyPath, openFolder, pickBackupFile, pickDownloadDir } from '../host'
 import { t, useI18n, translateServerMessage } from '../i18n/index.js'
 import { fmtBytes } from '../utils/format'
+import { notify, notifyError } from '../utils/notify'
+import ConfirmPopup from './ConfirmPopup.vue'
 
 const { locale, setLocale } = useI18n()
 const props = defineProps(['active', 'boot', 'hostMode', 'toastError'])
@@ -267,6 +271,7 @@ const queryClient = useQueryClient()
 const { isPending: saving, mutateAsync: save } = useSaveSettings()
 const exportingBackup = ref(false)
 const restoringBackup = ref(false)
+const restoreConfirmOpen = ref(false)
 const rebuildingTasks = ref(false)
 const saveState = ref('')
 const saveError = ref(null)
@@ -447,7 +452,7 @@ async function clearCache() {
   clearingCache.value = true
   try {
     cacheStats.value = await api('/api/v1/cache', undefined, { method: 'DELETE' })
-    showSuccessToast(t('settings.cacheCleared'))
+    notify(t('settings.cacheCleared'))
   } catch (e) {
     props.toastError(e)
   } finally {
@@ -557,7 +562,7 @@ async function applyDirectory(path, { autoSave = true } = {}) {
     saveError.value = dirCheckResult.value?.error
       ? { text: dirCheckResult.value.error }
       : { key: 'settings.dirNotWritable' }
-    showFailToast(saveErrorText.value)
+    notifyError(saveErrorText.value)
     return
   }
   await flushAutoSave()
@@ -567,26 +572,25 @@ async function openDownloadDir() {
   if (dirOpening.value) return
   const path = form.value.download.outdir || props.boot?.paths?.outdir
   if (!path) {
-    showToast(t('settings.errMissingOutdir'))
+    notify(t('settings.errMissingOutdir'))
     return
   }
   dirOpening.value = true
   try {
     const r = await openFolder(path)
-    if (r.status === 'opened') showSuccessToast(t('settings.dirOpened'))
-    if (r.status === 'copied') showSuccessToast(t('settings.pathCopied'))
-    if (r.status === 'copy-failed') showFailToast(t('settings.dirOpenFailed'))
+    if (r.status === 'copied') notify(t('settings.pathCopied'))
+    if (r.status === 'copy-failed') notifyError(t('settings.dirOpenFailed'))
   } catch (e) { props.toastError(e) } finally { dirOpening.value = false }
 }
 
 async function copyDownloadDir() {
   const path = form.value.download.outdir || props.boot?.paths?.outdir
   if (!path) {
-    showToast(t('settings.errMissingOutdir'))
+    notify(t('settings.errMissingOutdir'))
     return
   }
-  if (await copyPath(path)) showSuccessToast(t('settings.copied'))
-  else showFailToast(t('settings.copyFailed'))
+  if (await copyPath(path)) notify(t('settings.copied'))
+  else notifyError(t('settings.copyFailed'))
 }
 
 function applyRecommend() {
@@ -712,7 +716,7 @@ async function flushAutoSave() {
 async function checkDir({ notify = false } = {}) {
   const path = form.value.download.outdir
   if (!path) {
-    if (notify) showToast(t('settings.errMissingOutdir'))
+    if (notify) notifyError(t('settings.errMissingOutdir'))
     return false
   }
   if (checkingPath?.path === path) {
@@ -742,8 +746,8 @@ async function checkDir({ notify = false } = {}) {
       }
     }
     if (request.notify) {
-      if (dirOk.value) showSuccessToast(dirMsg.value)
-      else showFailToast(dirMsg.value)
+      if (dirOk.value) notify(dirMsg.value)
+      else notifyError(dirMsg.value)
     }
     return ok
   })()
@@ -754,8 +758,8 @@ async function testProxy() {
   testingProxy.value = true
   try {
     const { ok, elapsed_ms, error } = await api.testProxy(form.value.download.proxy || '')
-    if (ok) showSuccessToast(elapsed_ms == null ? t('settings.proxyOk') : t('settings.proxyOkMs', { ms: elapsed_ms }))
-    else showFailToast(error ? translateServerMessage(error) : t('settings.proxyFailed'))
+    if (ok) notify(elapsed_ms == null ? t('settings.proxyOk') : t('settings.proxyOkMs', { ms: elapsed_ms }))
+    else notifyError(error ? translateServerMessage(error) : t('settings.proxyFailed'))
   } catch (error) {
     props.toastError(error)
   } finally {
@@ -764,8 +768,8 @@ async function testProxy() {
 }
 
 async function copyText(value) {
-  if (await copyPath(value)) showSuccessToast(t('settings.copied'))
-  else showFailToast(t('settings.copyFailed'))
+  if (await copyPath(value)) notify(t('settings.copied'))
+  else notifyError(t('settings.copyFailed'))
 }
 
 async function runHw() {
@@ -773,7 +777,6 @@ async function runHw() {
   hwLoading.value = true
   try {
     hw.value = await api('/api/v1/hwtest?force=1', undefined, { timeoutMs: 95000 })
-    showSuccessToast(t('settings.hwDone'))
   } catch (e) { props.toastError(e) } finally { hwLoading.value = false }
 }
 
@@ -782,7 +785,7 @@ async function saveBackupToDir(dir) {
   exportingBackup.value = true
   try {
     const res = await api.saveBackup(dir)
-    showSuccessToast(t('settings.backupSaved', { name: res.name || t('settings.backup') }))
+    notify(t('settings.backupSaved', { name: res.name || t('settings.backup') }))
   } catch (e) {
     props.toastError(e)
   } finally {
@@ -817,13 +820,14 @@ async function exportBackup() {
   a.remove()
 }
 
-async function restoreBackup() {
+function restoreBackup() {
   if (restoringBackup.value) return
-  try {
-    await showConfirmDialog({ title: t('settings.restoreTitle'), message: t('settings.restoreConfirm') })
-  } catch {
-    return
-  }
+  restoreConfirmOpen.value = true
+}
+
+async function confirmRestoreBackup() {
+  restoreConfirmOpen.value = false
+  if (restoringBackup.value) return
   const selection = await pickBackupFile()
   if (selection.status === 'error') {
     props.toastError(selection.msg)
@@ -855,7 +859,7 @@ async function restoreBackup() {
       queryClient.invalidateQueries({ queryKey: ['favorites'] }),
       queryClient.invalidateQueries({ queryKey: ['history'] }),
     ])
-    showSuccessToast(t('settings.restoreSuccess'))
+    notify(t('settings.restoreSuccess'))
   } catch (e) {
     props.toastError(e)
   } finally {
@@ -869,8 +873,8 @@ async function rebuildTasks() {
   try {
     const r = await api.rebuildTasks()
     await queryClient.invalidateQueries({ queryKey: ['tasks'] })
-    if (r?.added > 0) showSuccessToast(t('settings.rebuildAdded', { count: r.added }))
-    else showToast(t('settings.rebuildNone'))
+    if (r?.added > 0) notify(t('settings.rebuildAdded', { count: r.added }))
+    else notify(t('settings.rebuildNone'))
   } catch (e) {
     props.toastError(e)
   } finally {

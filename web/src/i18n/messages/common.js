@@ -2,6 +2,7 @@ export default {
   'zh-CN': {
     'app.name': '木瓜下载器',
     'common.cancel': '取消',
+    'common.confirm': '确认',
     'common.close': '关闭',
     'common.retry': '重试',
     'common.listSep': '，',
@@ -24,6 +25,7 @@ export default {
     'deleteTask.title': '删除任务',
     'deleteTask.removeOnly': '仅移出',
     'deleteTask.deleteFiles': '删除文件',
+    'deleteTask.alsoDeleteFiles': '同时删除本地文件',
     'deleteTask.selectedCount': '已选 {n} 项',
     'deleteTask.confirmSingle': '删除「{name}」的记录？文件不会删。',
     'deleteTask.confirmBatch': '移出已选 {n} 条记录？文件不会删。',
@@ -94,6 +96,7 @@ export default {
   en: {
     'app.name': 'Papaya Down',
     'common.cancel': 'Cancel',
+    'common.confirm': 'Confirm',
     'common.close': 'Close',
     'common.retry': 'Retry',
     'common.listSep': ', ',
@@ -116,6 +119,7 @@ export default {
     'deleteTask.title': 'Delete Task',
     'deleteTask.removeOnly': 'Remove Only',
     'deleteTask.deleteFiles': 'Delete Files',
+    'deleteTask.alsoDeleteFiles': 'Also delete local files',
     'deleteTask.selectedCount': '{n} selected',
     'deleteTask.confirmSingle': 'Remove "{name}"? Local files are kept.',
     'deleteTask.confirmBatch': 'Remove {n} selected tasks? Local files are kept.',

@@ -690,6 +690,20 @@ func (a *App) RetryFailedTasks() int {
 	return a.opts.Tasks.RetryFailed()
 }
 
+func (a *App) PauseAllTasks() int {
+	if a.opts.Tasks == nil {
+		return 0
+	}
+	return a.opts.Tasks.PauseAll()
+}
+
+func (a *App) ResumeAllTasks() int {
+	if a.opts.Tasks == nil {
+		return 0
+	}
+	return a.opts.Tasks.ResumeAll()
+}
+
 func (a *App) ClearDoneTasks() int {
 	if a.opts.Tasks == nil {
 		return 0

@@ -905,6 +905,14 @@ func (s *Server) handleRetryFailedTasks(w http.ResponseWriter, _ *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.RetryFailedTasks()})
 }
 
+func (s *Server) handlePauseAllTasks(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.PauseAllTasks()})
+}
+
+func (s *Server) handleResumeAllTasks(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.ResumeAllTasks()})
+}
+
 func (s *Server) handleClearDoneTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.ClearDoneTasks()})
 }

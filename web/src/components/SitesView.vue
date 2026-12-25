@@ -18,25 +18,42 @@
     </div>
     <div v-if="sitesData && sitesData.sites.length === 0" class="empty">{{ t('sites.empty') }}</div>
     <div class="site-list" v-auto-animate>
-      <div v-for="s in displayedSites" :key="s.id" class="site-card">
-        <div>
-          <div class="site-top">
-            <van-switch :model-value="s.enabled" size="20" :aria-label="s.name" :loading="pendingSites.has(s.id) && !deleting.has(s.id)"
-              :disabled="pendingSites.has(s.id) || deleting.has(s.id)"
-              @update:model-value="val => toggleSite(s, val)" />
-            <div class="site-info">
-              <div class="site-name">{{ s.name }} <span class="site-meta">({{ s.id }})</span></div>
+      <div v-for="s in displayedSites" :key="s.id" class="site-card" :class="{ 'is-disabled': !s.enabled }">
+        <div class="site-main">
+          <van-switch :model-value="s.enabled" size="20" :aria-label="s.name" :loading="pendingSites.has(s.id) && !deleting.has(s.id)"
+            :disabled="pendingSites.has(s.id) || deleting.has(s.id)"
+            @update:model-value="val => toggleSite(s, val)" />
+          <div class="site-info">
+            <div class="site-top">
+              <div class="site-title-row">
+                <span class="site-name">{{ s.name }}</span>
+                <span class="site-group-badge">{{ formatGroupName(groupsById.get(s.group) ?? s.group) }}</span>
+                <span class="site-meta">{{ s.id }}</span>
+              </div>
+              <van-tag v-if="s.health" plain round :type="s.health.ok ? 'success' : 'danger'">
+                {{ s.health.ok ? t('sites.statusOk') : t('sites.statusErr') }}<template v-if="s.health.ok && s.health.seconds != null"> · {{ Math.round(s.health.seconds * 1000) }} ms</template>
+              </van-tag>
             </div>
-            <van-tag v-if="s.health" plain round :type="s.health.ok ? 'success' : 'danger'">
-              {{ s.health.ok ? t('sites.statusOk') : t('sites.statusErr') }}<template v-if="s.health.ok && s.health.seconds != null"> · {{ Math.round(s.health.seconds * 1000) }} ms</template>
-            </van-tag>
-          </div>
-          <div class="site-tags">
-            <span class="site-meta">{{ formatGroupName(groupsById.get(s.group) ?? s.group) }}</span>
-            <van-tag v-for="host in s.hosts" :key="host" plain round class="site-host">{{ host }}</van-tag>
-          </div>
-          <div v-if="s.health && !s.health.ok" class="site-health-error" :title="s.health.error ? translateServerMessage(s.health.error) : t('sites.checkFailed')">
-            {{ s.health.error ? translateServerMessage(s.health.error) : t('sites.checkFailed') }}
+            <div v-if="s.displayHosts.length" class="site-hosts">
+              <svg class="site-hosts-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
+                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 0 0 18M12 3a13.5 13.5 0 0 1 0 18" />
+              </svg>
+              <div class="site-hosts-list">
+                <template v-for="(host, idx) in visibleHosts(s)" :key="host">
+                  <span v-if="idx > 0" class="site-host-sep" aria-hidden="true">·</span>
+                  <span class="site-host-item" :class="{ 'is-primary': idx === 0 }">{{ host }}</span>
+                </template>
+                <button v-if="s.displayHosts.length > HOST_COLLAPSE_LIMIT" type="button" class="site-hosts-more"
+                  @click="toggleHosts(s.id)">
+                  {{ expandedHosts.has(s.id) ? t('sites.hostsCollapse') : `+${s.displayHosts.length - HOST_PREVIEW_COUNT}` }}
+                </button>
+              </div>
+            </div>
+            <div v-if="s.health && !s.health.ok" class="site-health-error" :title="s.health.error ? translateServerMessage(s.health.error) : t('sites.checkFailed')">
+              {{ s.health.error ? translateServerMessage(s.health.error) : t('sites.checkFailed') }}
+            </div>
           </div>
         </div>
         <div class="site-row">
@@ -53,17 +70,21 @@
         </div>
       </div>
     </div>
+    <ConfirmPopup :show="Boolean(pendingDeleteSite)" :title="t('sites.deleteSite')"
+      :message="pendingDeleteSite?.name || ''" :confirm-text="t('tasks.delete')" danger
+      @cancel="pendingDeleteSite = null" @confirm="confirmDeleteSite" />
   </section>
 </template>
 
 <script setup>
 import { computed, ref } from 'vue'
-import { showToast, showSuccessToast, showConfirmDialog } from 'vant'
 import { url } from '../api'
 import { usePendingActions, useSiteMutations, useSiteSelftest } from '../composables/usePapayaDown'
 import { pickSitePackFile } from '../host'
 import { t, translateServerMessage } from '../i18n/index.js'
 import { formatGroupName } from '../utils/format'
+import { notify, notifyError } from '../utils/notify'
+import ConfirmPopup from './ConfirmPopup.vue'
 
 const props = defineProps(['sitesData', 'active', 'toastError'])
 const { toastError } = props
@@ -72,14 +93,61 @@ const { selftest, selftestRunning, runSelftest } = useSiteSelftest(() => props.a
 const actions = usePendingActions('site-action')
 const pendingSites = computed(() => new Map(actions.value.map(action => [action.id, action.changes])))
 const groupsById = computed(() => new Map((props.sitesData?.groups || []).map(group => [group.id, group])))
-const displayedSites = computed(() => (props.sitesData?.sites || []).map(site => ({
-  ...site,
-  ...pendingSites.value.get(site.id),
-  health: selftest.value?.sites?.[site.id],
-})))
+const HOST_COLLAPSE_LIMIT = 4
+const HOST_PREVIEW_COUNT = 3
+const expandedHosts = ref(new Set())
+
+function normalizeHost(raw) {
+  const value = String(raw || '').trim()
+  if (!value) return ''
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`)
+    return parsed.host || value
+  } catch {
+    return value.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
+  }
+}
+
+function siteHosts(site) {
+  const seen = new Set()
+  const list = []
+  const push = raw => {
+    const host = normalizeHost(raw)
+    if (!host || seen.has(host)) return
+    seen.add(host)
+    list.push(host)
+  }
+  for (const h of site.hosts || []) push(h)
+  if (!list.length && site.base) push(site.base)
+  return list
+}
+
+function visibleHosts(site) {
+  if (site.displayHosts.length <= HOST_COLLAPSE_LIMIT || expandedHosts.value.has(site.id)) {
+    return site.displayHosts
+  }
+  return site.displayHosts.slice(0, HOST_PREVIEW_COUNT)
+}
+
+function toggleHosts(id) {
+  const next = new Set(expandedHosts.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedHosts.value = next
+}
+
+const displayedSites = computed(() => (props.sitesData?.sites || []).map(site => {
+  const merged = {
+    ...site,
+    ...pendingSites.value.get(site.id),
+    health: selftest.value?.sites?.[site.id],
+  }
+  return { ...merged, displayHosts: siteHosts(merged) }
+}))
 const importing = importSites.isPending
 const importResult = ref(null)
 const deleting = ref(new Set())
+const pendingDeleteSite = ref(null)
 
 async function detectSites() {
   if (selftestRunning.value) return
@@ -107,13 +175,13 @@ async function importSitePack(selection) {
     const failed = results.filter(result => result.error)
     const succeeded = results.length - failed.length
     if (!results.length) {
-      showToast({ type: 'fail', message: t('sites.importNoYaml') })
+      notifyError(t('sites.importNoYaml'))
     } else if (!succeeded) {
-      showToast({ type: 'fail', message: translateServerMessage(failed[0].error) })
+      notifyError(translateServerMessage(failed[0].error))
     } else if (failed.length) {
-      showToast(t('sites.importPartial', { ok: succeeded, fail: failed.length }))
+      notify(t('sites.importPartial', { ok: succeeded, fail: failed.length }))
     } else {
-      showToast({ type: 'success', message: t('sites.importSuccess', { count: succeeded }) })
+      notify(t('sites.importSuccess', { count: succeeded }))
     }
   } catch (e) { toastError(e) }
 }
@@ -140,14 +208,19 @@ async function saveSite(id, changes) {
   } catch (e) { toastError(e) }
 }
 
-async function deleteSite(site) {
+function deleteSite(site) {
   if (pendingSites.value.has(site.id) || deleting.value.has(site.id)) return
+  pendingDeleteSite.value = site
+}
+
+async function confirmDeleteSite() {
+  const site = pendingDeleteSite.value
+  pendingDeleteSite.value = null
+  if (!site || pendingSites.value.has(site.id) || deleting.value.has(site.id)) return
   deleting.value.add(site.id)
   try {
-    await showConfirmDialog({ title: t('sites.deleteSite'), message: site.name })
     await deleteSiteRequest({ id: site.id })
-    showSuccessToast(t('sites.deleted'))
-  } catch (e) { if (e !== 'cancel') toastError(e) } finally { deleting.value.delete(site.id) }
+  } catch (e) { toastError(e) } finally { deleting.value.delete(site.id) }
 }
 
 defineExpose({ importSitePack })

@@ -62,6 +62,8 @@ api.prioritizeTask = id => api(taskPath(id) + '/prioritize', {})
 api.deleteTask = (id, { deleteFiles = false } = {}) =>
   api(taskPath(id) + (deleteFiles ? '?delete_files=1' : ''), undefined, { method: 'DELETE' })
 api.retryFailedTasks = () => api('/api/v1/tasks/retry-failed', {})
+api.pauseAllTasks = () => api('/api/v1/tasks/pause-all', {})
+api.resumeAllTasks = () => api('/api/v1/tasks/resume-all', {})
 api.rebuildTasks = () => api('/api/v1/tasks/rebuild', {})
 api.batchTasks = payload => api('/api/v1/tasks/batch', payload)
 api.testProxy = proxy => api('/api/v1/proxy/test', { proxy }, { allowResultError: true })

@@ -250,6 +250,8 @@ export function usePapayaDown(authenticated) {
     prioritizeTask: taskMutation(api.prioritizeTask).mutateAsync,
     deleteTask: taskMutation(({ id, deleteFiles }) => api.deleteTask(id, { deleteFiles })).mutateAsync,
     retryFailedTasks: taskMutation(api.retryFailedTasks),
+    pauseAllTasks: taskMutation(api.pauseAllTasks),
+    resumeAllTasks: taskMutation(api.resumeAllTasks),
     batchTasks: taskMutation(api.batchTasks).mutateAsync,
   }
 }
