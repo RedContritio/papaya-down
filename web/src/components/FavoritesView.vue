@@ -6,13 +6,12 @@
           :class="{ active: activeCategory === cat.id }" :aria-selected="activeCategory === cat.id"
           @click="activeCategory = cat.id">
           <span>{{ cat.name }}</span>
-          <span class="task-tab-count">{{ cat.count }}</span>
         </button>
       </div>
     </div>
     <section class="section" aria-labelledby="favorite-videos-title">
       <div class="feature-toolbar">
-        <h2 id="favorite-videos-title">{{ activeCategoryName }} <span v-if="categoryFavorites.length" class="section-count">{{ categoryFavorites.length }}</span></h2>
+        <h2 id="favorite-videos-title">{{ activeCategoryName }}</h2>
         <van-button v-if="pendingDownload.length" size="small" type="primary" :loading="downloading"
           :disabled="creating" :aria-label="t('favorites.downloadUndownloadedAria')" @click="downloadAll">
           {{ t('favorites.downloadCount', { n: pendingDownload.length }) }}
@@ -38,7 +37,7 @@
     </section>
     <section class="section" aria-labelledby="favorite-bookmarks-title">
       <div class="feature-toolbar">
-        <h2 id="favorite-bookmarks-title">{{ t('favorites.bookmarks') }} <span v-if="categoryBookmarks.length" class="section-count">{{ categoryBookmarks.length }}</span></h2>
+        <h2 id="favorite-bookmarks-title">{{ t('favorites.bookmarks') }}</h2>
       </div>
       <div v-if="categoryBookmarks.length" class="bookmark-list" v-auto-animate>
         <div v-for="bookmark in categoryBookmarks" :key="bookmark.id" class="bookmark-chip">
@@ -114,15 +113,11 @@ const categoryTabs = computed(() => {
   const tabs = known.map(g => ({
     id: g.id,
     name: g.name,
-    count: props.favorites.filter(f => resolveFavoriteGroup(f) === g.id).length +
-      props.bookmarks.filter(b => resolveBookmarkGroup(b) === g.id).length,
   }))
   if (hasOther && known.length > 0) {
     tabs.push({
       id: '__other__',
       name: t('favorites.other'),
-      count: props.favorites.filter(f => !knownIds.has(resolveFavoriteGroup(f))).length +
-        props.bookmarks.filter(b => !knownIds.has(resolveBookmarkGroup(b))).length,
     })
   }
   return tabs
@@ -155,6 +150,8 @@ const categoryBookmarks = computed(() => props.bookmarks.filter(b => matchesCate
 const completedTasks = computed(() => props.tasks.filter(task => task.status === 'done'))
 const downloaded = computed(() => new Set(categoryFavorites.value
   .filter(favorite => findTaskForMedia(completedTasks.value, favorite)).map(favorite => favorite.id)))
+const inTaskList = computed(() => new Set(categoryFavorites.value
+  .filter(favorite => findTaskForMedia(props.tasks, favorite)).map(favorite => favorite.id)))
 const visibleFavorites = computed(() => {
   const term = query.value.toLowerCase()
   return categoryFavorites.value.filter(favorite => {
@@ -162,7 +159,7 @@ const visibleFavorites = computed(() => {
     return [favorite.title, favorite.code, favorite.slug].some(value => value?.toLowerCase().includes(term)) || !term
   })
 })
-const pendingDownload = computed(() => visibleFavorites.value.filter(favorite => !downloaded.value.has(favorite.id)))
+const pendingDownload = computed(() => visibleFavorites.value.filter(favorite => !inTaskList.value.has(favorite.id)))
 
 async function downloadAll() {
   if (downloading.value || props.creating || !pendingDownload.value.length) return

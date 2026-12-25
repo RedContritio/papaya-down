@@ -26,6 +26,8 @@
 
 ### Fixed
 
+- **收藏页批量下载与界面精简**：收藏页批量下载排除已在任务列表（下载中/排队/暂停/已完成/失败）中的条目，且后端批量建任务在解析上游前即优先跳过已存在链接避免误报失败或触发站点限流；移除收藏页分类标签与分组标题旁无意义的数量角标；诊断信息将版本置顶并清晰区分应用版本与内核版本。
+- **路由 Tab 保持与「进行中」分组折叠**：切换底部/侧边导航同步更新路径（如 `/tasks`、`/favorites`、`/sites`、`/settings`，兼容反向代理 `base_path` 及浏览器前进后退），刷新页面自动保持在当前标签页；任务页「全部」视图下的「进行中」分组同样支持点击折叠收起。
 - **反向代理与宿主网关 CSRF 兼容**：遵循 W3C Fetch Metadata / Go `net/http.CrossOriginProtection` 语义，浏览器携带 `Sec-Fetch-Site: same-origin`（或 `none`）时不再因反代剥离端口（如 Nginx `proxy_set_header Host $host`、fnOS 桌面网关）或改写 `Host` 头而误报 `403 拒绝跨站请求`，同时保留 `Origin: null`、`cross-site`/`same-site` 及表单 `Content-Type` 拦截；旧版无 `Sec-Fetch-Site` 浏览器在宿主网关通道下同样兼容无端口 `Host` 同主机名匹配。
 - **搜索排序与筛选展示顺序**：解析站点包 YAML 时保留 `search.sorts` 与 `search.filters` 的声明顺序，修复搜索页排序下拉框与筛选标签按英文字母排序导致展示乱序的问题。
 

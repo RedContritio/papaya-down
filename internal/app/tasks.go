@@ -227,6 +227,12 @@ func (a *App) CreateTasks(ctx context.Context, req CreateTasksReq) (CreateTasksR
 			failed = append(failed, map[string]string{"url": u, "code": string(apperr.CodeInvalidInput), "message": "需要 http(s) 链接"})
 			continue
 		}
+		if !req.Force && !hasEpisodes && req.MultiStream != "all" {
+			if dup, reason, found := a.findExistingTaskForBatchURL(u, req.Provider); found {
+				skipped = append(skipped, skippedResp(dup, u, "", dup.StreamKey, reason))
+				continue
+			}
+		}
 		media, ok := op.series[i]
 		if !ok {
 			if msg := limiter.checkTripped(u); msg != "" {
@@ -524,6 +530,58 @@ func (a *App) duplicateChecker(media resolve.Media, force bool, ignoreParams []s
 		}
 		return "", false
 	}
+}
+
+func (a *App) findExistingTaskForBatchURL(rawURL, provider string) (task.Task, string, bool) {
+	if a == nil || a.opts.Tasks == nil {
+		return task.Task{}, "", false
+	}
+	targetURL := favoriteURL(rawURL)
+	if targetURL == "" {
+		return task.Task{}, "", false
+	}
+	cat := a.catalog()
+	var site profile.Site
+	var haveSite bool
+	if provider != "" {
+		site, haveSite = cat.Site(provider)
+	}
+	if !haveSite {
+		site, haveSite = cat.SiteForURL(rawURL)
+	}
+	if haveSite {
+		if eff, err := profile.MergeStreamPolicy(a.configSnapshot().Resolve.Streams, site.Resolve.Streams); err == nil && eff.Select == profile.SelectAll {
+			return task.Task{}, "", false
+		}
+	}
+	var best task.Task
+	var bestReason string
+	bestRank := 99
+	for _, existing := range a.opts.Tasks.List() {
+		if favoriteURL(existing.URL) != targetURL {
+			continue
+		}
+		var reason string
+		var rank int
+		switch existing.Status {
+		case task.StatusRunning, task.StatusQueued:
+			reason, rank = "已在下载队列中", 0
+		case task.StatusDone:
+			reason, rank = "已下载", 1
+		default:
+			reason, rank = "任务已存在，可继续或重试", 2
+		}
+		if rank < bestRank {
+			best, bestReason, bestRank = existing, reason, rank
+			if rank == 0 {
+				break
+			}
+		}
+	}
+	if bestReason == "" {
+		return task.Task{}, "", false
+	}
+	return best, bestReason, true
 }
 
 func existingTaskStreamKey(existing task.Task, ignoreParams []string) string {

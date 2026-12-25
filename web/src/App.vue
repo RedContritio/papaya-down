@@ -170,7 +170,7 @@
 
 <script setup>
 import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
-import { api, taskCoverUrl } from './api'
+import { BASE, api, taskCoverUrl } from './api'
 import { useBookmarkMutations, useFavoriteMutations, useHistoryMutations, usePapayaDown } from './composables/usePapayaDown'
 import { stopAllCardPreviews } from './composables/useCardPreview'
 import { useDetail } from './composables/useDetail'
@@ -201,14 +201,49 @@ const tabs = computed(() => [
   { id: 'sites', name: t('nav.sites'), icon: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM3 12h18m-9-9c2.2 2.5 3.3 5.5 3.3 9s-1.1 6.5-3.3 9c-2.2-2.5-3.3-5.5-3.3-9s1.1-6.5 3.3-9Z' },
   { id: 'settings', name: t('nav.settings'), icon: 'M4 6h5m4 0h7M9 3v6M4 12h9m4 0h3m-3-3v6M4 18h2m4 0h10M6 15v6' },
 ])
-const tab = ref('search')
+const TAB_IDS = new Set(['search', 'favorites', 'tasks', 'sites', 'settings'])
+
+function readTabFromLocation() {
+  if (typeof location === 'undefined') return 'search'
+  const pathname = location.pathname || '/'
+  const rel = pathname.startsWith(BASE) ? pathname.slice(BASE.length) : pathname.replace(/^\/+/, '')
+  const seg = rel.split('/')[0]
+  return TAB_IDS.has(seg) ? seg : 'search'
+}
+
+function tabPathname(id) {
+  return id === 'search' ? BASE : `${BASE}${id}`
+}
+
+let syncingFromPopState = false
+function syncTabHistory(id, { push = true } = {}) {
+  if (typeof location === 'undefined' || typeof history === 'undefined') return
+  const targetPath = tabPathname(id)
+  if (location.pathname === targetPath) return
+  const nextUrl = `${targetPath}${location.search}${location.hash}`
+  try {
+    if (push) history.pushState(history.state, '', nextUrl)
+    else history.replaceState(history.state, '', nextUrl)
+  } catch { /* ignore history restrictions */ }
+}
+
+const tab = ref(readTabFromLocation())
 const tabScroll = new Map()
 watch(tab, async (next, prev) => {
   if (prev) tabScroll.set(prev, window.scrollY)
+  if (!syncingFromPopState) syncTabHistory(next, { push: true })
   stopAllCardPreviews()
   await nextTick()
   window.scrollTo(0, tabScroll.get(next) || 0)
 })
+
+function onPopState() {
+  const next = readTabFromLocation()
+  if (next === tab.value) return
+  syncingFromPopState = true
+  tab.value = next
+  queueMicrotask(() => { syncingFromPopState = false })
+}
 const authenticated = ref(false)
 const {
   boot, bookmarks, favorites, history, invalidateHistory, sites, taskData, tasks, creating, createTasks, checkSession,
@@ -696,11 +731,13 @@ async function applyAuthCallback() {
 onMounted(async () => {
   mounted = true
   window.addEventListener('papaya-down-auth-required', showAuthPrompt)
+  window.addEventListener('popstate', onPopState)
   try { await initializeSession() } catch (e) { toastError(e) }
 })
 onUnmounted(() => {
   mounted = false
   window.removeEventListener('papaya-down-auth-required', showAuthPrompt)
+  window.removeEventListener('popstate', onPopState)
   resetSearch()
   cleanupDetail()
 })

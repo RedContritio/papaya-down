@@ -30,6 +30,10 @@ export async function detectHost(opts) {
   return host?.name || 'Web'
 }
 
+export function getHostVersion() {
+  return typeof activeHost?.version === 'string' ? activeHost.version.trim() : ''
+}
+
 export function setServerChannel(ch) {
   activeHost?.setServerChannel?.(ch || '')
 }

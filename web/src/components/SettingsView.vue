@@ -156,12 +156,12 @@
           </div>
         </van-collapse-item>
         <van-collapse-item name="diagnostics" :title="t('settings.sectionDiagnostics')">
+          <div v-if="appVersionDisplay" class="row"><label>{{ t('settings.diagAppVersion') }}</label><span>{{ appVersionDisplay }}</span></div>
+          <div class="row"><label>{{ appVersionDisplay ? t('settings.diagCoreVersion') : t('settings.diagVersion') }}</label><span class="hint">{{ coreVersionDisplay }}</span></div>
+          <div class="row"><label>{{ t('settings.diagHost') }}</label><span class="hint">{{ hostMode }}</span></div>
           <div class="row"><label>{{ t('settings.diagLan') }}</label><span class="hint">{{ lanUrls[0] || t('settings.lanOff') }}</span></div>
           <div class="row"><label>{{ t('settings.diagDevice') }}</label><span>{{ t('settings.diagDeviceVal', { cores: boot.system.cpu_cores, mem: boot.system.mem_gb }) }}</span></div>
           <div class="row"><label>{{ t('settings.diagRecommend') }}</label><span>{{ t('settings.diagRecommendVal', { jobs: boot.recommend.jobs, tasks: boot.recommend.max_tasks }) }}</span></div>
-          <div class="row"><label>{{ t('settings.diagVersion') }}</label><span class="hint">{{ boot.build?.version || boot.version || '—' }}</span></div>
-          <div class="row"><label>{{ t('settings.diagCommit') }}</label><span class="hint">{{ boot.build?.commit || '—' }}</span></div>
-          <div class="row"><label>{{ t('settings.diagHost') }}</label><span class="hint">{{ hostMode }}</span></div>
           <div class="row">
             <label>FFmpeg</label>
             <span v-if="boot.ffmpeg?.found" class="hint">{{ boot.ffmpeg.path || t('settings.ffmpegReady') }}</span>
@@ -251,7 +251,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useQueryClient } from '@tanstack/vue-query'
 import { api, url } from '../api'
 import { useSaveSettings } from '../composables/usePapayaDown'
-import { canInstallFFmpeg, canOpenFolder, copyPath, openFolder, pickBackupFile, pickDownloadDir } from '../host'
+import { canInstallFFmpeg, canOpenFolder, copyPath, getHostVersion, openFolder, pickBackupFile, pickDownloadDir } from '../host'
 import { t, useI18n, translateServerMessage } from '../i18n/index.js'
 import { fmtBytes } from '../utils/format'
 import { notify, notifyError } from '../utils/notify'
@@ -313,6 +313,24 @@ const supportsOpenFolder = computed(() => {
 const supportsInstallFFmpeg = computed(() => {
   void props.hostMode
   return canInstallFFmpeg()
+})
+function formatSemver(raw) {
+  const v = String(raw || '').trim()
+  if (!v) return ''
+  const describe = v.match(/^v?(\d+\.\d+\.\d+)-\d+-g[0-9a-f]+$/i)
+  if (describe) return `v${describe[1]}-dev`
+  return /^\d+\.\d+/.test(v) ? `v${v}` : v
+}
+const appVersionDisplay = computed(() => {
+  void props.hostMode
+  return formatSemver(getHostVersion())
+})
+const coreVersionDisplay = computed(() => {
+  const ver = formatSemver(props.boot?.build?.version || props.boot?.version || '')
+  const commit = String(props.boot?.build?.commit || '').trim()
+  if (!ver) return commit || '—'
+  if (commit && commit !== 'local' && !ver.includes(commit)) return `${ver} (${commit})`
+  return ver
 })
 const dirBreadcrumbs = computed(() => {
   const raw = dirListing.value?.path || ''

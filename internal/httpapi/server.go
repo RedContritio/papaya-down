@@ -407,8 +407,17 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, s.opts.Web, name)
 		return
 	}
-	// SPA 兜底：只有"像页面"的请求回 index.html。
+	// SPA 兜底：只有"像页面"的请求回 index.html；带尾斜杠的子路径（如 /tasks/）先规范化去掉尾斜杠，
+	// 避免 index.html 内的相对资源路径（./assets/...）解析到子目录下。
 	if path.Ext(name) == "" {
+		if r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/") {
+			target := s.base + strings.TrimRight(r.URL.Path, "/")
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+			return
+		}
 		if st, err := fs.Stat(s.opts.Web, "index.html"); err == nil && !st.IsDir() {
 			http.ServeFileFS(w, r, s.opts.Web, "index.html")
 			return

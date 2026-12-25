@@ -382,3 +382,51 @@ func TestCreateTasksBatchRateLimitCircuitBreaker(t *testing.T) {
 		t.Fatalf("server hitsByPath = %v, want only /p/1 and /p/2 hit (0 hits for /p/3 and /p/4)", hitsByPath)
 	}
 }
+
+func TestCreateTasksBatchSkipsExistingWithoutResolve(t *testing.T) {
+	t.Setenv("PAPAYA_DOWN_ALLOW_PRIVATE_URLS", "1")
+	oldGap := batchHostMinGap
+	batchHostMinGap = 0
+	t.Cleanup(func() { batchHostMinGap = oldGap })
+
+	var existingHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/existing/index.m3u8" {
+			existingHits.Add(1)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:1,\nseg.ts\n"))
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Download.OutDir = filepath.Join(dir, "out")
+	mgr := task.New(func() int { return 2 })
+	defer mgr.Stop()
+
+	existingURL := ts.URL + "/existing/index.m3u8"
+	mgr.Add(&task.Task{
+		ID:     "t-existing",
+		URL:    existingURL,
+		Title:  "Existing",
+		Status: task.StatusQueued,
+	})
+
+	a := New(Options{Config: cfg, Tasks: mgr, StateDir: dir})
+	newURL := ts.URL + "/fresh/index.m3u8"
+	resp, err := a.CreateTasks(context.Background(), CreateTasksReq{
+		URLs:   []string{existingURL, newURL},
+		Paused: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTasks error: %v", err)
+	}
+	if len(resp.Created) != 1 || len(resp.Skipped) != 1 || len(resp.Failed) != 0 {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if existingHits.Load() != 0 {
+		t.Fatalf("existing URL should be skipped before resolve, got %d upstream hits", existingHits.Load())
+	}
+}

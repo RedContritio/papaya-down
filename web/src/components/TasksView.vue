@@ -32,7 +32,7 @@
     <div v-else class="task-groups">
       <section v-for="section in renderedSections" :key="section.key" class="task-group">
         <div v-if="section.label" class="task-group-head">
-          <button v-if="section.kind === 'done'" type="button" class="task-group-toggle"
+          <button type="button" class="task-group-toggle"
             :aria-expanded="section.state !== 'collapsed'" @click="toggleGroupCollapse(section)">
             <svg class="task-group-chevron" :class="{ collapsed: section.state === 'collapsed' }"
               viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"
@@ -42,14 +42,10 @@
             <span>{{ section.label }}</span>
             <span class="task-group-count">{{ section.total }}</span>
           </button>
-          <template v-else>
-            <span>{{ section.label }}</span>
-            <span class="task-group-count">{{ section.total }}</span>
-          </template>
         </div>
 
         <!-- 进行中任务：专属下载队列卡（左 3:2 满高封面 + 右三层 + 底部独立操作栏） -->
-        <div v-if="section.kind === 'active'" class="task-list">
+        <div v-if="section.kind === 'active' && section.items.length" class="task-list">
           <article v-for="task in section.items" :key="task.id" class="task-card task-active-card"
             :class="{ 'is-selecting': selecting, 'is-selected': selectedIds.has(task.id) }"
             @click="selecting ? toggleSelect(task.id) : null">
@@ -479,7 +475,12 @@ const renderedSections = computed(() => {
   return groupedSections.value.map(section => {
     const total = section.items.length
     if (section.kind !== 'done') {
-      return { ...section, total, state: 'expanded', canTogglePreview: false }
+      if (!section.label || searching) {
+        return { ...section, total, state: 'expanded', expandable: false, canTogglePreview: false }
+      }
+      const state = groupStates.value.get(section.key) ?? 'expanded'
+      const items = state === 'collapsed' ? [] : section.items
+      return { ...section, items, total, state, expandable: false, canTogglePreview: false }
     }
     const isFirstDone = doneIdx === 0
     doneIdx++
