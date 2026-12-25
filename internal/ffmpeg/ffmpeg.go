@@ -170,7 +170,7 @@ func Path() (string, bool) {
 	return "", false
 }
 
-// BuildArgs 拼 ffmpeg 参数，统一输出标准 MP4 + faststart。
+// BuildArgs 拼 ffmpeg 参数，单遍输出标准 MP4（不启用二次全文件搬移的 +faststart，减少机械盘 I/O 放大）。
 // 不限制 probesize/analyzeduration，避免首关键帧 >32KiB 时漏探 AAC 音轨。
 func BuildArgs(out, mode string, fromStdin bool, source string, progress bool) []string {
 	mode = NormalizeMode(mode)
@@ -194,7 +194,7 @@ func BuildArgs(out, mode string, fromStdin bool, source string, progress bool) [
 	} else {
 		args = append(args, "-c", "copy", "-bsf:a", "aac_adtstoasc")
 	}
-	return append(args, "-max_muxing_queue_size", "2048", "-movflags", "+faststart", out)
+	return append(args, "-max_muxing_queue_size", "2048", out)
 }
 
 func modeArgs(mode string) []string {

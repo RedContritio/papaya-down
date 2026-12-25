@@ -103,7 +103,7 @@ func TestBuildArgs(t *testing.T) {
 			mode: "off",
 			want: []string{
 				"-i", "input file.ts", "-c", "copy", "-bsf:a", "aac_adtstoasc",
-				"-max_muxing_queue_size", "2048", "-movflags", "+faststart",
+				"-max_muxing_queue_size", "2048",
 			},
 		},
 		{
@@ -114,16 +114,15 @@ func TestBuildArgs(t *testing.T) {
 				"-f", "mpegts", "-i", "pipe:0",
 				"-c:v", "hevc_qsv", "-preset", "medium", "-global_quality", "26", "-tag:v", "hvc1",
 				"-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-max_muxing_queue_size", "2048",
-				"-movflags", "+faststart",
 			},
 		},
 		{
-			name: "software H264 with two threads and faststart",
+			name: "software H264 with two threads",
 			mode: "h264_sw",
 			want: []string{
 				"-i", "input file.ts", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
 				"-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-threads", "2",
-				"-max_muxing_queue_size", "2048", "-movflags", "+faststart",
+				"-max_muxing_queue_size", "2048",
 			},
 		},
 	} {
@@ -155,7 +154,7 @@ func TestEncoders(t *testing.T) {
 	}
 }
 
-func TestBuildArgsRealRemuxPreservesAudioAndFaststart(t *testing.T) {
+func TestBuildArgsRealRemuxPreservesAudioAndSinglePassMP4(t *testing.T) {
 	ffmpegPath, ok := Path()
 	if !ok {
 		t.Skip("ffmpeg unavailable")
@@ -207,17 +206,38 @@ func TestBuildArgsRealRemuxPreservesAudioAndFaststart(t *testing.T) {
 		t.Fatalf("expected an initial video keyframe larger than 64 KiB, got %s", firstPacket)
 	}
 
-	out := filepath.Join(dir, "output.mp4")
-	run(t, ffmpegPath, BuildArgs(out, ModeOff, false, tsPath, false)...)
-	streams := strings.Fields(string(run(t, ffprobePath, "-v", "error",
-		"-show_entries", "stream=codec_name,codec_type", "-of", "csv=p=0", out)))
-	if !slices.Contains(streams, "h264,video") || !slices.Contains(streams, "aac,audio") {
-		t.Fatalf("expected H.264 video and AAC audio, got %q", streams)
-	}
-	boxes := topLevelMP4Boxes(t, out)
-	moov, mdat := slices.Index(boxes, "moov"), slices.Index(boxes, "mdat")
-	if !slices.Contains(boxes, "ftyp") || moov < 0 || mdat <= moov || slices.Contains(boxes, "moof") {
-		t.Fatalf("expected ftyp and moov before mdat with no moof boxes, got %v", boxes)
+	for _, tc := range []struct {
+		name      string
+		fromStdin bool
+	}{
+		{name: "file", fromStdin: false},
+		{name: "stdin-pipe", fromStdin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(dir, "output-"+tc.name+".mp4")
+			args := BuildArgs(out, ModeOff, tc.fromStdin, tsPath, false)
+			cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+			if tc.fromStdin {
+				inFile, err := os.Open(tsPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer inFile.Close()
+				cmd.Stdin = inFile
+			}
+			if stderr, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("ffmpeg %q: %v\n%s", args, err, stderr)
+			}
+			streams := strings.Fields(string(run(t, ffprobePath, "-v", "error",
+				"-show_entries", "stream=codec_name,codec_type", "-of", "csv=p=0", out)))
+			if !slices.Contains(streams, "h264,video") || !slices.Contains(streams, "aac,audio") {
+				t.Fatalf("expected H.264 video and AAC audio, got %q", streams)
+			}
+			boxes := topLevelMP4Boxes(t, out)
+			if !slices.Contains(boxes, "ftyp") || !slices.Contains(boxes, "moov") || !slices.Contains(boxes, "mdat") || slices.Contains(boxes, "moof") {
+				t.Fatalf("expected standard MP4 boxes (ftyp/mdat/moov without moof), got %v", boxes)
+			}
+		})
 	}
 }
 

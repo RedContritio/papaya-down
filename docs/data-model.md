@@ -87,7 +87,7 @@ backup:
 | `download` | `allow_delete_files` | `bool` | `false` | 是否允许删除任务时同步删除本地文件（显式安全开关，关闭时返回 `403 forbidden`）。 |
 | `download` | `limit` | `int` | `0` | 单任务下载分片上限（`>=0`，`0` 表示不限制，主要用于调试/试下）。 |
 | `media` | `layout` | `string` | `"flat"` | 目录布局：`flat` \| `emby_code` \| `emby_cast`。 |
-| `media` | `remux` / `metadata` / `nfo` / `keep_parts` | `bool` | `true` / `true` / `true` / `false` | 是否封装 MP4（faststart）、写封面与 `metadata.json`、写标准 `.nfo`、保留分片临时目录。 |
+| `media` | `remux` / `metadata` / `nfo` / `keep_parts` | `bool` | `true` / `true` / `true` / `false` | 是否单遍封装标准 MP4、写封面与 `metadata.json`、写标准 `.nfo`、保留分片临时目录。 |
 | `media` | `transcode` | `string` | `"off"` | 视频编码档位：`off` \| `hevc_qsv` \| `h264_qsv` \| `hevc_sw` \| `h264_sw`（音频一律 copy）。 |
 | `search` | `prefetch_pages` | `int` | `1` | 搜索翻页前后各预取的页数，收敛到 `0..3`；`0` 表示关闭预取。 |
 | `resolve` | `streams` | `StreamPolicy` | 见上 | 全局默认流策略；严格校验拒绝未知字段与 `null`，详见 [规则字段参考](site-reference.md)。 |
