@@ -99,16 +99,16 @@
 
           <template v-else>
             <template v-if="streams.length > 1">
-              <div class="list-title">{{ t('detail.streamsTitle', { selected: streamSel.length, total: streams.length }) }}</div>
+              <div class="list-title">{{ isMultiStreamSelect ? t('detail.streamsTitle', { selected: streamSel.length, total: streams.length }) : t('detail.streamsSingleTitle', { total: streams.length }) }}</div>
               <div class="eps" v-auto-animate>
                 <button type="button" v-for="st in streams" :key="st.id" class="ep"
-                  :class="{ active: streamSel.includes(st.id), current: activeStreamId === st.id }"
-                  :aria-pressed="streamSel.includes(st.id)"
+                  :class="isMultiStreamSelect ? { active: streamSel.includes(st.id), current: activeStreamId === st.id } : { active: activeStreamId === st.id }"
+                  :aria-pressed="isMultiStreamSelect ? streamSel.includes(st.id) : activeStreamId === st.id"
                   @click="onStreamClick(st.id)">
                   {{ st.label || st.id }}
                 </button>
               </div>
-              <div class="task-actions">
+              <div v-if="isMultiStreamSelect" class="task-actions">
                 <van-button size="small" plain @click="streamSel = streams.map(s => s.id)">{{ t('detail.selectAll') }}</van-button>
                 <van-button size="small" plain @click="streamSel = activeStreamId ? [activeStreamId] : []">{{ t('detail.currentOnly') }}</van-button>
               </div>
@@ -135,38 +135,38 @@
     <div class="detail-bottom" v-if="detail && !loading">
       <div class="detail-dock">
         <div v-if="taskInProgress" class="dock-progress" role="status">
-          <van-progress class="task-progress" :percentage="taskPct(activeTask)" :show-pivot="false" />
+          <van-progress class="task-progress" :percentage="taskPct(dockTask)" :show-pivot="false" />
           <div class="task-line">
-            <span>{{ translateServerMessage(activeTask.message) || phaseLabel(activeTask.phase) || taskStatusLabel(activeTask.status) }}</span>
-            <span v-if="activeTask.phase === 'download'">{{ fmtSpeed(activeTask.speed) }} · {{ t('detail.segments', { done: activeTask.done, total: activeTask.total }) }}</span>
-            <span v-else-if="activeTask.total > 0">{{ t('detail.segments', { done: activeTask.done, total: activeTask.total }) }}</span>
+            <span>{{ translateServerMessage(dockTask.message) || phaseLabel(dockTask.phase) || taskStatusLabel(dockTask.status) }}</span>
+            <span v-if="dockTask.phase === 'download'">{{ fmtSpeed(dockTask.speed) }} · {{ t('detail.segments', { done: dockTask.done, total: dockTask.total }) }}</span>
+            <span v-else-if="dockTask.total > 0">{{ t('detail.segments', { done: dockTask.done, total: dockTask.total }) }}</span>
           </div>
         </div>
         <div v-else-if="taskNeedsRetry" class="dock-status" role="status">
-          <span class="status" :class="activeTask.status">{{ taskStatusLabel(activeTask.status) }}</span>
-          <span>{{ translateServerMessage(activeTask.error || activeTask.message) }}</span>
+          <span class="status" :class="dockTask.status">{{ taskStatusLabel(dockTask.status) }}</span>
+          <span>{{ translateServerMessage(dockTask.error || dockTask.message) }}</span>
         </div>
         <div class="dock-actions">
           <template v-if="taskInProgress">
             <van-button type="primary" @click="playDetail">{{ t('detail.play') }}</van-button>
             <van-button plain @click="emit('tasks')">{{ t('detail.tasks') }}</van-button>
           </template>
-          <template v-else-if="activeTask?.status === 'done'">
+          <template v-else-if="dockTask?.status === 'done'">
             <van-button type="primary" @click="playDetail">{{ t('detail.play') }}</van-button>
-            <van-button plain :loading="creating" @click="emit('download', { force: true })">{{ t('detail.redownload') }}</van-button>
+            <van-button plain :loading="creating" :disabled="downloadDisabled" @click="emit('download', { force: true })">{{ t('detail.redownload') }}</van-button>
           </template>
           <template v-else-if="taskNeedsRetry">
-            <van-button type="primary" :loading="pendingTasks.get(activeTask.id) === 'retry'" :disabled="pendingTasks.has(activeTask.id) || creating" @click="emit('retry', activeTask)">
-              {{ activeTask.status === 'error' ? t('detail.retry') : t('detail.resume') }}
+            <van-button type="primary" :loading="pendingTasks.get(dockTask.id) === 'retry'" :disabled="pendingTasks.has(dockTask.id) || creating" @click="emit('retry', dockTask)">
+              {{ dockTask.status === 'error' ? t('detail.retry') : t('detail.resume') }}
             </van-button>
-            <van-button plain v-if="isLiveTask(activeTask) || streamSrc" @click="playDetail">{{ t('detail.play') }}</van-button>
-            <van-button plain :loading="creating" :disabled="pendingTasks.has(activeTask.id)" @click="emit('download', { force: true })">{{ t('detail.redownload') }}</van-button>
+            <van-button plain v-if="isLiveTask(dockTask) || streamSrc" @click="playDetail">{{ t('detail.play') }}</van-button>
+            <van-button plain :loading="creating" :disabled="pendingTasks.has(dockTask.id) || downloadDisabled" @click="emit('download', { force: true })">{{ t('detail.redownload') }}</van-button>
           </template>
           <template v-else>
-            <van-button type="primary" :loading="creating" @click="emit('download', { force: false })">
+            <van-button type="primary" :loading="creating" :disabled="downloadDisabled" @click="emit('download', { force: false })">
               {{ downloadBtnLabel }}
             </van-button>
-            <van-button v-if="detail.kind === 'single' && streamSrc" plain @click="playDetail">{{ t('detail.play') }}</van-button>
+            <van-button v-if="detail.kind === 'single' && canPlayDetail" plain @click="playDetail">{{ t('detail.play') }}</van-button>
             <van-button v-if="seriesCreated" plain @click="emit('tasks')">{{ t('detail.tasks') }}</van-button>
           </template>
         </div>
@@ -181,7 +181,7 @@ import { hlsPlaylistUrl, url } from '../api'
 import { copyPath } from '../host'
 import { t, translateServerMessage, useI18n } from '../i18n/index.js'
 import { bookmarkKey, bookmarkKinds, findBookmark, seriesPrefix } from '../utils/bookmarks'
-import { canonicalUrl, coverUrl, findTaskForMedia, fmtBytes, fmtEta, fmtSpeed, hideImg, playableVariant, taskPct, uniqueVariants } from '../utils/format'
+import { coverUrl, findTaskForMedia, fmtBytes, fmtEta, fmtSpeed, hideImg, mediaIdentityKey, playableVariant, taskPct, uniqueVariants } from '../utils/format'
 import { notify, notifyError } from '../utils/notify'
 
 const { locale } = useI18n()
@@ -203,9 +203,16 @@ const genresExpanded = ref(false)
 const activeStream = computed(() =>
   (props.streams || []).find(s => s.id === props.activeStreamId) || props.streams?.[0] || null
 )
+const isMultiStreamSelect = computed(() => (props.streams?.length || 0) > 1 && props.detail?.stream_mode === 'all')
+const multiStreamSelectionDiffers = computed(() =>
+  isMultiStreamSelect.value && (
+    streamSel.value.some(id => id !== activeStream.value?.id) ||
+    !streamSel.value.includes(activeStream.value?.id)
+  )
+)
 const downloadBtnLabel = computed(() => {
   if (props.detail?.kind === 'series') return t('detail.downloadEpisodes', { count: episodeSel.value.length })
-  if ((props.streams?.length || 0) > 1 && props.detail?.stream_mode === 'all') {
+  if (isMultiStreamSelect.value) {
     return t('detail.downloadStreams', { count: streamSel.value.length })
   }
   const q = quality.value === 'auto' ? t('detail.qualityAuto') : quality.value
@@ -213,6 +220,11 @@ const downloadBtnLabel = computed(() => {
 })
 
 function onStreamClick(id) {
+  if (!isMultiStreamSelect.value) {
+    streamSel.value = [id]
+    if (id !== props.activeStreamId) emit('select-stream', id)
+    return
+  }
   if (id === props.activeStreamId) {
     if (streamSel.value.includes(id)) streamSel.value = streamSel.value.filter(x => x !== id)
     else streamSel.value = [...streamSel.value, id]
@@ -248,9 +260,22 @@ const metadataGroups = computed(() => {
 })
 
 const displayedVariants = computed(() => uniqueVariants(props.variants))
-const activeTask = computed(() => props.detail?.kind === 'single'
-  ? findTaskForMedia(props.tasks, props.detail, { quality: quality.value, streamKey: activeStream.value?.key || '', latestFirst: true })
-  : undefined)
+const activeTask = computed(() => {
+  if (props.detail?.kind !== 'single') return undefined
+  const streamKey = activeStream.value?.key || ''
+  return findTaskForMedia(props.tasks, props.detail, { quality: quality.value, streamKey, latestFirst: true })
+    || findTaskForMedia(props.tasks, props.detail, { streamKey, latestFirst: true })
+})
+const dockTask = computed(() => (multiStreamSelectionDiffers.value ? undefined : activeTask.value))
+const downloadDisabled = computed(() => {
+  if (props.streamProbing) return true
+  if (props.detail?.kind === 'series') return episodeSel.value.length === 0
+  if (isMultiStreamSelect.value && streamSel.value.length === 0) return true
+  if (!multiStreamSelectionDiffers.value && (props.variants?.length || 0) > 0 && !displayedVariants.value.some(playableVariant)) {
+    return true
+  }
+  return false
+})
 const streamSrc = computed(() => {
   const d = props.detail
   if (!d || d.kind !== 'single') return ''
@@ -277,8 +302,7 @@ function playDetail() {
       url: hlsPlaylistUrl(v.url, referer),
       default: v.label === selected?.label,
     }))
-    const baseKey = canonicalUrl(d?.url || '') || st?.key || streamSrc.value
-    const mediaKey = (props.streams?.length || 0) > 1 && st?.key ? `${baseKey}#${st.key}` : baseKey
+    const mediaKey = mediaIdentityKey(d, st?.key || '') || streamSrc.value
     emit('play-online', {
       src: streamSrc.value,
       title: (props.streams?.length || 0) > 1 && st?.label ? `${d?.title || code.value} · ${st.label}` : (d?.title || code.value),
@@ -288,8 +312,8 @@ function playDetail() {
     })
   }
 }
-const taskInProgress = computed(() => ['queued', 'running'].includes(activeTask.value?.status))
-const taskNeedsRetry = computed(() => ['paused', 'error'].includes(activeTask.value?.status))
+const taskInProgress = computed(() => ['queued', 'running'].includes(dockTask.value?.status))
+const taskNeedsRetry = computed(() => ['paused', 'error'].includes(dockTask.value?.status))
 
 const previewEl = ref(null)
 const showPreview = ref(false)
@@ -355,7 +379,7 @@ watch([showPreview, previewSrc, () => props.loading], async ([show, src, loading
     const { default: Artplayer } = await import('artplayer')
     if (previewSession !== session || !previewEl.value) return
     const useWebFullscreen = !document.fullscreenEnabled
-    if (useWebFullscreen) Artplayer.DBCLICK_FULLSCREEN = false
+    Artplayer.DBCLICK_FULLSCREEN = !useWebFullscreen
     Artplayer.RECONNECT_TIME_MAX = 0
     const art = session.art = new Artplayer({
       container: previewEl.value,

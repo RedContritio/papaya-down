@@ -14,6 +14,7 @@ const defaultPlaybackGrace = 200 * time.Millisecond
 type playbackGate struct {
 	mu     sync.Mutex
 	active int
+	gen    uint64
 	idleCh chan struct{}
 	timer  *time.Timer
 	grace  time.Duration
@@ -37,6 +38,7 @@ func (g *playbackGate) Enter() func() {
 		return func() {}
 	}
 	g.mu.Lock()
+	g.gen++
 	if g.timer != nil {
 		g.timer.Stop()
 		g.timer = nil
@@ -62,16 +64,25 @@ func (g *playbackGate) Enter() func() {
 			if g.active > 0 {
 				return
 			}
+			g.gen++
 			if g.grace <= 0 {
+				if g.timer != nil {
+					g.timer.Stop()
+					g.timer = nil
+				}
 				g.signalIdleLocked()
 				return
 			}
 			if g.timer != nil {
 				g.timer.Stop()
 			}
+			gen := g.gen
 			g.timer = time.AfterFunc(g.grace, func() {
 				g.mu.Lock()
 				defer g.mu.Unlock()
+				if g.gen != gen {
+					return
+				}
 				g.timer = nil
 				if g.active == 0 {
 					g.signalIdleLocked()
@@ -113,6 +124,7 @@ func (g *playbackGate) Close() {
 		return
 	}
 	g.mu.Lock()
+	g.gen++
 	if g.timer != nil {
 		g.timer.Stop()
 		g.timer = nil

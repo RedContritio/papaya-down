@@ -1,11 +1,12 @@
 package app
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -21,17 +22,31 @@ import (
 )
 
 const (
-	liveSessionTTL = 15 * time.Minute
+	liveSessionTTL  = 15 * time.Minute
 	maxLiveSessions = 32
 )
 
+type liveSessionCall struct {
+	done chan struct{}
+	sess *liveSession
+	err  error
+}
+
+type liveKeyCall struct {
+	done chan struct{}
+	key  []byte
+	err  error
+}
+
 type liveSession struct {
+	targetDir   string
 	fingerprint string
 	layout      *download.PartsLayout
 	lastUsed    time.Time
 
-	keyMu sync.Mutex
-	keys  map[string][]byte
+	keyMu       sync.Mutex
+	keys        map[string][]byte
+	keyInflight map[string]*liveKeyCall
 
 	initMu   sync.Mutex
 	segMu    sync.Mutex
@@ -53,30 +68,61 @@ func (s *liveSession) lockForSegment(index int) *sync.Mutex {
 }
 
 func (s *liveSession) getKey(ctx context.Context, a *App, uri string) ([]byte, error) {
-	s.keyMu.Lock()
-	if key, ok := s.keys[uri]; ok {
-		s.keyMu.Unlock()
-		return key, nil
-	}
-	s.keyMu.Unlock()
-
-	if cached, ok := a.ReadHLSCache(uri); ok && len(cached) > 0 {
+	for {
 		s.keyMu.Lock()
-		if s.keys == nil {
-			s.keys = make(map[string][]byte)
+		if key, ok := s.keys[uri]; ok {
+			s.keyMu.Unlock()
+			return key, nil
 		}
-		s.keys[uri] = cached
+		if call := s.keyInflight[uri]; call != nil {
+			s.keyMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil && ctx.Err() == nil && errors.Is(call.err, context.Canceled) {
+					continue
+				}
+				return call.key, call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if s.keyInflight == nil {
+			s.keyInflight = make(map[string]*liveKeyCall)
+		}
+		call := &liveKeyCall{done: make(chan struct{})}
+		s.keyInflight[uri] = call
 		s.keyMu.Unlock()
+
+		key, err := s.fetchKey(ctx, a, uri)
+
+		s.keyMu.Lock()
+		delete(s.keyInflight, uri)
+		if err == nil {
+			if s.keys == nil {
+				s.keys = make(map[string][]byte)
+			}
+			s.keys[uri] = key
+		}
+		call.key = key
+		call.err = err
+		close(call.done)
+		s.keyMu.Unlock()
+		return key, err
+	}
+}
+
+func (s *liveSession) fetchKey(ctx context.Context, a *App, uri string) ([]byte, error) {
+	if cached, ok := a.ReadHLSCache(uri); ok && len(cached) == 16 {
 		return cached, nil
 	}
 	if a.opts.Client == nil {
 		return nil, apperr.New(apperr.CodeInternal, "传输层未初始化")
 	}
-	ctx, err := mediaTarget(ctx, uri)
+	targetCtx, err := mediaTarget(ctx, uri)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := a.opts.Client.Get(ctx, uri, transport.Request{
+	raw, err := a.opts.Client.Get(targetCtx, uri, transport.Request{
 		Referer:     s.layout.Referer,
 		Tries:       3,
 		IdleTimeout: 15 * time.Second,
@@ -85,12 +131,9 @@ func (s *liveSession) getKey(ctx context.Context, a *App, uri string) ([]byte, e
 	if err != nil {
 		return nil, mediaFetchError("获取解密密钥失败", err)
 	}
-	s.keyMu.Lock()
-	if s.keys == nil {
-		s.keys = make(map[string][]byte)
+	if len(raw) != 16 {
+		return nil, apperr.New(apperr.CodeNetwork, fmt.Sprintf("解密密钥长度异常: %d", len(raw)))
 	}
-	s.keys[uri] = raw
-	s.keyMu.Unlock()
 	return raw, nil
 }
 
@@ -115,25 +158,152 @@ func (a *App) taskTargetDir(t *task.Task) string {
 	return "downloads"
 }
 
+// SetActivePartsLayout 注册正在运行的 download.Run 布局，使边下边播复用同一份签名分片 URL 与 parts 目录。
+func (a *App) SetActivePartsLayout(taskID string, layout *download.PartsLayout) {
+	if a == nil || taskID == "" || layout == nil {
+		return
+	}
+	a.liveMu.Lock()
+	if a.activeLayouts == nil {
+		a.activeLayouts = make(map[string]*download.PartsLayout)
+	}
+	a.activeLayouts[taskID] = layout
+	if sess, ok := a.liveSessions[taskID]; ok && sess.layout != layout {
+		delete(a.liveSessions, taskID)
+	}
+	a.liveMu.Unlock()
+}
+
+// ClearActivePartsLayout 清除任务的活跃下载分片布局注册。
+func (a *App) ClearActivePartsLayout(taskID string) {
+	if a == nil || taskID == "" {
+		return
+	}
+	a.liveMu.Lock()
+	delete(a.activeLayouts, taskID)
+	a.liveMu.Unlock()
+}
+
 func (a *App) evictLiveSession(id string) {
+	if a == nil || id == "" {
+		return
+	}
 	a.liveMu.Lock()
 	delete(a.liveSessions, id)
+	delete(a.liveInflight, id)
+	delete(a.activeLayouts, id)
 	a.liveMu.Unlock()
+}
+
+func (a *App) clearAllLiveSessions() {
+	if a == nil {
+		return
+	}
+	a.liveMu.Lock()
+	a.liveSessions = make(map[string]*liveSession)
+	clear(a.liveInflight)
+	a.activeLayouts = make(map[string]*download.PartsLayout)
+	a.liveMu.Unlock()
+}
+
+func (a *App) storeLiveSessionLocked(id string, sess *liveSession, now time.Time) {
+	if a.liveSessions == nil {
+		a.liveSessions = make(map[string]*liveSession)
+	}
+	for existingID, existing := range a.liveSessions {
+		if now.Sub(existing.lastUsed) >= liveSessionTTL {
+			delete(a.liveSessions, existingID)
+		}
+	}
+	if len(a.liveSessions) >= maxLiveSessions {
+		var oldestID string
+		var oldestAt time.Time
+		for existingID, existing := range a.liveSessions {
+			if oldestID == "" || existing.lastUsed.Before(oldestAt) {
+				oldestID = existingID
+				oldestAt = existing.lastUsed
+			}
+		}
+		if oldestID != "" {
+			delete(a.liveSessions, oldestID)
+		}
+	}
+	a.liveSessions[id] = sess
 }
 
 func (a *App) getOrCreateLiveSession(ctx context.Context, t *task.Task) (*liveSession, error) {
 	targetDir := a.taskTargetDir(t)
 	fp := taskLiveFingerprint(t, targetDir)
-	now := time.Now()
 
-	a.liveMu.Lock()
-	if sess, ok := a.liveSessions[t.ID]; ok && sess.fingerprint == fp && now.Sub(sess.lastUsed) < liveSessionTTL {
-		sess.lastUsed = now
+	for {
+		now := time.Now()
+		a.liveMu.Lock()
+		if active := a.activeLayouts[t.ID]; active != nil {
+			if sess, ok := a.liveSessions[t.ID]; ok && sess.layout == active {
+				sess.lastUsed = now
+				a.liveMu.Unlock()
+				return sess, nil
+			}
+			sess := &liveSession{
+				fingerprint: fp, targetDir: targetDir,
+				layout:   active,
+				lastUsed: now,
+				keys:     make(map[string][]byte),
+				segLocks: make(map[int]*sync.Mutex),
+			}
+			a.storeLiveSessionLocked(t.ID, sess, now)
+			a.liveMu.Unlock()
+			return sess, nil
+		}
+		if sess, ok := a.liveSessions[t.ID]; ok && sess.fingerprint == fp && now.Sub(sess.lastUsed) < liveSessionTTL {
+			sess.lastUsed = now
+			a.liveMu.Unlock()
+			return sess, nil
+		}
+		if call := a.liveInflight[t.ID]; call != nil {
+			a.liveMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil && ctx.Err() == nil && errors.Is(call.err, context.Canceled) {
+					continue
+				}
+				return call.sess, call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if a.liveInflight == nil {
+			a.liveInflight = make(map[string]*liveSessionCall)
+		}
+		call := &liveSessionCall{done: make(chan struct{})}
+		a.liveInflight[t.ID] = call
 		a.liveMu.Unlock()
-		return sess, nil
-	}
-	a.liveMu.Unlock()
 
+		sess, err := a.buildLiveSession(ctx, t, targetDir, fp)
+
+		a.liveMu.Lock()
+		if a.liveInflight[t.ID] != call {
+			sess, err = nil, apperr.New(apperr.CodeNotFound, "任务已变更")
+		} else {
+			delete(a.liveInflight, t.ID)
+		}
+		if err == nil {
+			if active := a.activeLayouts[t.ID]; active != nil {
+				sess.layout = active
+			}
+			if !a.isTaskPartsSealed(t.ID) {
+				a.storeLiveSessionLocked(t.ID, sess, time.Now())
+			}
+		}
+		call.sess = sess
+		call.err = err
+		close(call.done)
+		a.liveMu.Unlock()
+		return sess, err
+	}
+}
+
+func (a *App) buildLiveSession(ctx context.Context, t *task.Task, targetDir, fp string) (*liveSession, error) {
 	if len(t.Media) == 0 {
 		return nil, apperr.New(apperr.CodeNotFound, "任务暂无可播放分片")
 	}
@@ -148,13 +318,13 @@ func (a *App) getOrCreateLiveSession(ctx context.Context, t *task.Task) (*liveSe
 	if !ok || strings.TrimSpace(stream.URL) == "" {
 		return nil, apperr.New(apperr.CodeNotFound, "任务暂无可播放分片")
 	}
-	ctx, err := mediaTarget(ctx, stream.URL)
+	targetCtx, err := mediaTarget(ctx, stream.URL)
 	if err != nil {
 		return nil, err
 	}
 
 	release := a.playback.Enter()
-	layout, err := download.ResolvePartsLayout(ctx, a.opts.Client, m, download.Request{
+	layout, err := download.ResolvePartsLayout(targetCtx, a.opts.Client, m, download.Request{
 		PartsKey:      t.PartsKey,
 		OutDir:        targetDir,
 		Layout:        t.Layout,
@@ -167,39 +337,87 @@ func (a *App) getOrCreateLiveSession(ctx context.Context, t *task.Task) (*liveSe
 		return nil, mediaFetchError("解析任务播放列表失败", err)
 	}
 
-	sess := &liveSession{
-		fingerprint: fp,
-		layout:      layout,
-		lastUsed:    time.Now(),
-		keys:        make(map[string][]byte),
-		segLocks:    make(map[int]*sync.Mutex),
-	}
+	return &liveSession{
+		fingerprint: fp, targetDir: targetDir,
+		layout:   layout,
+		lastUsed: time.Now(),
+		keys:     make(map[string][]byte),
+		segLocks: make(map[int]*sync.Mutex),
+	}, nil
+}
 
+func (a *App) taskPartsLock(id string) *sync.Mutex {
+	a.partsGuardMu.Lock()
+	defer a.partsGuardMu.Unlock()
+	if a.partsLocks == nil {
+		a.partsLocks = make(map[string]*sync.Mutex)
+	}
+	mu := a.partsLocks[id]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		a.partsLocks[id] = mu
+	}
+	return mu
+}
+
+func (a *App) isTaskPartsSealed(id string) bool {
+	if a == nil || id == "" {
+		return false
+	}
+	a.partsGuardMu.Lock()
+	sealed := a.sealedParts[id] > 0
+	a.partsGuardMu.Unlock()
+	return sealed
+}
+
+func (a *App) sealTaskParts(id string) {
+	if a == nil || id == "" {
+		return
+	}
+	mu := a.taskPartsLock(id)
+	mu.Lock()
+	a.partsGuardMu.Lock()
+	if a.sealedParts == nil {
+		a.sealedParts = make(map[string]int)
+	}
+	a.sealedParts[id]++
+	a.partsGuardMu.Unlock()
+	mu.Unlock()
+}
+
+func (a *App) unsealTaskParts(id string, removed bool) {
+	if a == nil || id == "" {
+		return
+	}
+	a.partsGuardMu.Lock()
+	if n := a.sealedParts[id]; n > 1 {
+		a.sealedParts[id] = n - 1
+	} else {
+		delete(a.sealedParts, id)
+		if removed {
+			delete(a.partsLocks, id)
+		}
+	}
+	a.partsGuardMu.Unlock()
+}
+
+func (a *App) writeTaskPartIfAllowed(id string, sess *liveSession, path string, data []byte) {
+	if a == nil || id == "" || path == "" || len(data) == 0 {
+		return
+	}
+	mu := a.taskPartsLock(id)
+	mu.Lock()
+	defer mu.Unlock()
+	if a.isTaskPartsSealed(id) || !a.canWriteTaskParts(id) {
+		return
+	}
 	a.liveMu.Lock()
-	if a.liveSessions == nil {
-		a.liveSessions = make(map[string]*liveSession)
-	}
-	for id, existing := range a.liveSessions {
-		if now.Sub(existing.lastUsed) >= liveSessionTTL {
-			delete(a.liveSessions, id)
-		}
-	}
-	if len(a.liveSessions) >= maxLiveSessions {
-		var oldestID string
-		var oldestAt time.Time
-		for id, existing := range a.liveSessions {
-			if oldestID == "" || existing.lastUsed.Before(oldestAt) {
-				oldestID = id
-				oldestAt = existing.lastUsed
-			}
-		}
-		if oldestID != "" {
-			delete(a.liveSessions, oldestID)
-		}
-	}
-	a.liveSessions[t.ID] = sess
+	current := a.liveSessions[id] == sess
 	a.liveMu.Unlock()
-	return sess, nil
+	if !current {
+		return
+	}
+	_, _ = download.WritePartInRoot(sess.targetDir, sess.layout.PartsDir, path, data)
 }
 
 func isLivePlayableStatus(st task.Status) bool {
@@ -226,8 +444,12 @@ func (a *App) canWriteTaskParts(id string) bool {
 	return isLivePlayableStatus(cur.Status) && !isPostDownloadPhaseName(cur.Phase)
 }
 
-func openLocalPartStream(path, fallbackType string) (*HLSStream, bool) {
-	f, err := os.Open(path)
+func (s *liveSession) openLocalPartStream(path, fallbackType string) (*HLSStream, bool) {
+	rel, ok := insideTaskDir(s.targetDir, path)
+	if !ok {
+		return nil, false
+	}
+	f, err := os.OpenInRoot(s.targetDir, rel)
 	if err != nil {
 		return nil, false
 	}
@@ -236,13 +458,18 @@ func openLocalPartStream(path, fallbackType string) (*HLSStream, bool) {
 		_ = f.Close()
 		return nil, false
 	}
-	reader := bufio.NewReader(f)
-	peekSize := min(16, int(st.Size()))
-	head, _ := reader.Peek(peekSize)
+	var head [16]byte
+	n, readErr := f.ReadAt(head[:min(16, int(st.Size()))], 0)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		_ = f.Close()
+		return nil, false
+	}
 	return &HLSStream{
-		Reader:        reader,
+		File:          f,
+		ModTime:       st.ModTime(),
+		Reader:        f,
 		Closer:        f,
-		ContentType:   sniffHLSSegmentType(head, fallbackType),
+		ContentType:   sniffHLSSegmentType(head[:n], fallbackType),
 		ContentLength: st.Size(),
 	}, true
 }
@@ -334,12 +561,12 @@ func (a *App) OpenTaskLiveInit(ctx context.Context, id string) (*HLSStream, erro
 	if initURL == "" || initPath == "" {
 		return nil, apperr.New(apperr.CodeNotFound, "任务不包含 init 分片")
 	}
-	if stream, ok := openLocalPartStream(initPath, "video/mp4"); ok {
+	if stream, ok := sess.openLocalPartStream(initPath, "video/mp4"); ok {
 		return stream, nil
 	}
 	sess.initMu.Lock()
 	defer sess.initMu.Unlock()
-	if stream, ok := openLocalPartStream(initPath, "video/mp4"); ok {
+	if stream, ok := sess.openLocalPartStream(initPath, "video/mp4"); ok {
 		return stream, nil
 	}
 
@@ -370,9 +597,7 @@ func (a *App) OpenTaskLiveInit(ctx context.Context, id string) (*HLSStream, erro
 	if len(raw) == 0 {
 		return nil, apperr.New(apperr.CodeNetwork, "init 分片为空")
 	}
-	if a.canWriteTaskParts(id) {
-		_ = download.WritePart(initPath, raw)
-	}
+	a.writeTaskPartIfAllowed(id, sess, initPath, raw)
 	return &HLSStream{
 		Reader:        bytes.NewReader(raw),
 		ContentType:   "video/mp4",
@@ -397,7 +622,7 @@ func (a *App) OpenTaskLiveSegment(ctx context.Context, id string, index int) (*H
 		fallbackType = "video/mp4"
 	}
 
-	if stream, ok := openLocalPartStream(segPath, fallbackType); ok {
+	if stream, ok := sess.openLocalPartStream(segPath, fallbackType); ok {
 		return stream, nil
 	}
 
@@ -405,7 +630,7 @@ func (a *App) OpenTaskLiveSegment(ctx context.Context, id string, index int) (*H
 	mu.Lock()
 	defer mu.Unlock()
 
-	if stream, ok := openLocalPartStream(segPath, fallbackType); ok {
+	if stream, ok := sess.openLocalPartStream(segPath, fallbackType); ok {
 		return stream, nil
 	}
 
@@ -452,9 +677,7 @@ func (a *App) OpenTaskLiveSegment(ctx context.Context, id string, index int) (*H
 	if len(plain) == 0 {
 		return nil, apperr.New(apperr.CodeNetwork, "分片内容为空")
 	}
-	if a.canWriteTaskParts(id) {
-		_ = download.WritePart(segPath, plain)
-	}
+	a.writeTaskPartIfAllowed(id, sess, segPath, plain)
 	head := plain
 	if len(head) > 16 {
 		head = head[:16]

@@ -569,9 +569,11 @@ var diskFreeBytes = platform.FreeBytes
 
 // TaskRunnerOptions 配置下载执行器的可选扩展能力。
 type TaskRunnerOptions struct {
-	Sink         storage.Sink
-	WaitPriority func(ctx context.Context) error
-	ReadCache    func(segURL string) ([]byte, bool)
+	Sink          storage.Sink
+	WaitPriority  func(ctx context.Context) error
+	ReadCache     func(segURL string) ([]byte, bool)
+	OnLayoutReady func(taskID string, layout *download.PartsLayout)
+	OnLayoutDone  func(taskID string)
 }
 
 // TaskRunner 将 task.Manager 与 download.Run 连接起来（默认使用 storage.LocalSink）。
@@ -592,6 +594,9 @@ func TaskRunnerWithOptions(client *transport.Client, mgr *task.Manager, outdir f
 	}
 	return func(ctx context.Context, t *task.Task) task.Result {
 		ctx = publicCtx(ctx)
+		if opts.OnLayoutDone != nil {
+			defer opts.OnLayoutDone(t.ID)
+		}
 		var m resolve.Media
 		if len(t.Media) == 0 {
 			return task.Result{Err: errors.New("任务缺少 media 快照")}
@@ -630,6 +635,11 @@ func TaskRunnerWithOptions(client *transport.Client, mgr *task.Manager, outdir f
 			TargetOut:     targetOut,
 			WaitPriority:  opts.WaitPriority,
 			ReadCache:     opts.ReadCache,
+			OnLayoutReady: func(layout *download.PartsLayout) {
+				if opts.OnLayoutReady != nil {
+					opts.OnLayoutReady(t.ID, layout)
+				}
+			},
 			OnFinalized:   func(out string) { mgr.PublishFinalOutput(t, out) },
 			OutDir:        target,
 			Quality:       t.Quality,

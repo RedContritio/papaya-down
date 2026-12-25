@@ -2,12 +2,13 @@ import { computed, ref, watch } from 'vue'
 import { api } from '../api'
 import { t } from '../i18n/index.js'
 import { stopAllCardPreviews } from './useCardPreview'
-import { playableVariant } from '../utils/format'
+import { findTaskForMedia, playableVariant } from '../utils/format'
 import { notify } from '../utils/notify'
 
 const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000
 
 export function useDetail({
+  tasks,
   creating,
   createTasks,
   showCreatedTasks,
@@ -64,9 +65,21 @@ export function useDetail({
     const remembered = streamQualities.value[streamId]
     if (remembered && variants.value.some(v => v.label === remembered && playableVariant(v))) {
       quality.value = remembered
-    } else {
-      quality.value = variants.value.find(playableVariant)?.label || 'auto'
+      return
     }
+    const st = streams.value.find(s => s.id === streamId) || streams.value[0] || null
+    const existing = detail.value?.kind === 'single'
+      ? findTaskForMedia(tasks?.value, detail.value, { streamKey: st?.key || '', latestFirst: true })
+      : undefined
+    if (existing?.quality) {
+      const qLower = existing.quality.toLowerCase()
+      const matched = variants.value.find(v => v.label.toLowerCase() === qLower && playableVariant(v))
+      if (matched) {
+        quality.value = matched.label
+        return
+      }
+    }
+    quality.value = variants.value.find(playableVariant)?.label || 'auto'
   }
 
   function applyDetail(r) {

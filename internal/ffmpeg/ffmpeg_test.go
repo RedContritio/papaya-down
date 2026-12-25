@@ -95,20 +95,24 @@ func TestBuildArgs(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		mode            string
+		source          string
 		stdin, progress bool
 		want            []string
 	}{
 		{
-			name: "copy file to MP4",
-			mode: "off",
+			name:   "copy ts file to MP4",
+			mode:   "off",
+			source: "input file.ts",
 			want: []string{
 				"-i", "input file.ts", "-c", "copy", "-bsf:a", "aac_adtstoasc",
 				"-max_muxing_queue_size", "2048",
 			},
 		},
 		{
-			name: "QSV from stdin to MP4 with progress",
-			mode: " HEVC_QSV ", stdin: true, progress: true,
+			name:   "QSV from stdin to MP4 with progress",
+			mode:   " HEVC_QSV ",
+			source: "input file.ts",
+			stdin:  true, progress: true,
 			want: []string{
 				"-progress", "pipe:2", "-nostats",
 				"-f", "mpegts", "-i", "pipe:0",
@@ -117,12 +121,41 @@ func TestBuildArgs(t *testing.T) {
 			},
 		},
 		{
-			name: "software H264 with two threads",
-			mode: "h264_sw",
+			name:   "software H264 ts with two threads",
+			mode:   "h264_sw",
+			source: "input file.TS",
 			want: []string{
-				"-i", "input file.ts", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+				"-i", "input file.TS", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
 				"-c:a", "copy", "-bsf:a", "aac_adtstoasc", "-threads", "2",
 				"-max_muxing_queue_size", "2048",
+			},
+		},
+		{
+			name:   "copy fMP4 omits aac_adtstoasc",
+			mode:   "off",
+			source: "input file.fmp4",
+			want: []string{
+				"-i", "input file.fmp4", "-c", "copy",
+				"-max_muxing_queue_size", "2048",
+			},
+		},
+		{
+			name:   "transcode fMP4 omits aac_adtstoasc",
+			mode:   "h264_sw",
+			source: "input file.fmp4",
+			want: []string{
+				"-i", "input file.fmp4", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+				"-c:a", "copy", "-threads", "2",
+				"-max_muxing_queue_size", "2048",
+			},
+		},
+		{
+			name:   "transcode mp4 omits aac_adtstoasc",
+			mode:   "hevc_qsv",
+			source: "input.mp4",
+			want: []string{
+				"-i", "input.mp4", "-c:v", "hevc_qsv", "-preset", "medium", "-global_quality", "26", "-tag:v", "hvc1",
+				"-c:a", "copy", "-max_muxing_queue_size", "2048",
 			},
 		},
 	} {
@@ -130,7 +163,7 @@ func TestBuildArgs(t *testing.T) {
 			const out = "output file.mp4"
 			want := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, tc.want...)
 			want = append(want, out)
-			if got := BuildArgs(out, tc.mode, tc.stdin, "input file.ts", tc.progress); !reflect.DeepEqual(got, want) {
+			if got := BuildArgs(out, tc.mode, tc.stdin, tc.source, tc.progress); !reflect.DeepEqual(got, want) {
 				t.Errorf("BuildArgs() =\n%q\nwant\n%q", got, want)
 			}
 		})

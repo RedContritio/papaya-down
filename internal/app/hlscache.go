@@ -41,43 +41,39 @@ func (a *App) hlsCacheTTL() time.Duration {
 
 // ReadHLSCache 从共享 S3-FIFO HLS 缓存读取原始分片字节（供下载器与边下边播复用）。
 func (a *App) ReadHLSCache(rawURL string) ([]byte, bool) {
-	if a == nil || a.hlsCache == nil || a.hlsCacheMaxBytes() <= 0 {
+	f, size, _, ok := a.openHLSCacheFile(rawURL)
+	if !ok {
 		return nil, false
 	}
-	key := hlsSegmentCacheKey(rawURL)
-	dir := a.hlsCacheDir()
-	if !a.hlsCache.Touch(dir, key, a.hlsCacheTTL()) {
-		return nil, false
-	}
-	b, err := os.ReadFile(filepath.Join(dir, key))
-	if err != nil || len(b) == 0 {
-		a.hlsCache.Delete(dir, key)
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, size))
+	if err != nil || int64(len(b)) != size {
 		return nil, false
 	}
 	return b, true
 }
 
-func (a *App) openHLSCacheFile(rawURL string) (*os.File, int64, bool) {
+func (a *App) openHLSCacheFile(rawURL string) (*os.File, int64, time.Time, bool) {
 	if a == nil || a.hlsCache == nil || a.hlsCacheMaxBytes() <= 0 {
-		return nil, 0, false
+		return nil, 0, time.Time{}, false
 	}
 	key := hlsSegmentCacheKey(rawURL)
 	dir := a.hlsCacheDir()
 	if !a.hlsCache.Touch(dir, key, a.hlsCacheTTL()) {
-		return nil, 0, false
+		return nil, 0, time.Time{}, false
 	}
-	f, err := os.Open(filepath.Join(dir, key))
+	f, err := os.OpenInRoot(dir, key)
 	if err != nil {
 		a.hlsCache.Delete(dir, key)
-		return nil, 0, false
+		return nil, 0, time.Time{}, false
 	}
 	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 {
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > maxSingleHLSSegmentCacheBytes {
 		_ = f.Close()
 		a.hlsCache.Delete(dir, key)
-		return nil, 0, false
+		return nil, 0, time.Time{}, false
 	}
-	return f, st.Size(), true
+	return f, st.Size(), st.ModTime(), true
 }
 
 // hlsCacheWriter 在向播放器流式回传分片的同时零延迟顺手落盘，仅在完整读到 EOF 时原子提交进 S3-FIFO。

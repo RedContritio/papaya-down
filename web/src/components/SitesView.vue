@@ -6,11 +6,14 @@
       <van-button plain tag="a" :href="url('/api/v1/sites/export')">{{ t('sites.export') }}</van-button>
       <span v-if="selftest?.checked_at" class="hint">{{ t('sites.lastCheck', { time: selftest.checked_at }) }}</span>
     </div>
-    <div v-if="importResult?.length" class="hint" style="margin-bottom: 12px">
-      {{ t('sites.importResult') }}
-      <span v-for="(r, i) in importResult" :key="i">
-        {{ r.id || r.file }}<span v-if="r.error" style="color:var(--danger)">{{ t('sites.importResultErr', { error: translateServerMessage(r.error) }) }}</span>{{ t('sites.importResultSep') }}
+    <div v-if="importResult?.length" class="hint import-result-bar">
+      <span>
+        {{ t('sites.importResult') }}
+        <template v-for="(r, i) in importResult" :key="i">
+          <template v-if="i > 0">{{ t('sites.importResultSep') }}</template>{{ r.id || r.file }}<span v-if="r.error" style="color:var(--danger)">{{ t('sites.importResultErr', { error: translateServerMessage(r.error) }) }}</span>
+        </template>
       </span>
+      <button type="button" class="icon-btn import-result-close" :title="t('common.close')" :aria-label="t('common.close')" @click="importResult = null">×</button>
     </div>
     <div v-if="sitesData && sitesData.site_errors && sitesData.site_errors.length" class="site-card" style="border-color: rgba(255,95,86,.4)">
       <div class="site-name" style="color: var(--danger)">{{ t('sites.loadErrorsTitle') }}</div>
@@ -192,7 +195,9 @@ function toggleSite(site, enabled) {
 
 async function updatePriority(site, event) {
   const input = event.target
-  const priority = Number(input.value) || 50
+  const raw = input.value.trim()
+  const parsed = raw === '' ? NaN : Number(raw)
+  const priority = Number.isFinite(parsed) ? Math.min(999, Math.max(1, Math.round(parsed))) : site.priority
   if (priority === site.priority) {
     input.value = site.priority
     return

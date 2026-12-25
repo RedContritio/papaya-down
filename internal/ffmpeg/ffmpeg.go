@@ -183,16 +183,23 @@ func BuildArgs(out, mode string, fromStdin bool, source string, progress bool) [
 	} else {
 		args = append(args, "-i", source)
 	}
+	isTS := fromStdin || strings.HasSuffix(strings.ToLower(source), ".ts")
 	prof := modeArgs(mode)
 	if prof != nil {
 		args = append(args, prof...)
-		args = append(args, "-c:a", "copy", "-bsf:a", "aac_adtstoasc")
+		args = append(args, "-c:a", "copy")
+		if isTS {
+			args = append(args, "-bsf:a", "aac_adtstoasc")
+		}
 		if mode == ModeHEVCSW || mode == ModeH264SW {
 			// 软编只给两个核，别把 NAS 跑满。
 			args = append(args, "-threads", "2")
 		}
 	} else {
-		args = append(args, "-c", "copy", "-bsf:a", "aac_adtstoasc")
+		args = append(args, "-c", "copy")
+		if isTS {
+			args = append(args, "-bsf:a", "aac_adtstoasc")
+		}
 	}
 	return append(args, "-max_muxing_queue_size", "2048", out)
 }

@@ -11,7 +11,7 @@ export function usePopupFocus(open) {
   }
 
   function trapFocus(event) {
-    const controls = event.currentTarget.querySelectorAll('button:not(:disabled), textarea:not(:disabled), select:not(:disabled)')
+    const controls = event.currentTarget.querySelectorAll('button:not(:disabled), input:not(:disabled):not([type="hidden"]):not([hidden]), textarea:not(:disabled), select:not(:disabled)')
     const first = controls[0]
     const last = controls[controls.length - 1]
     const active = document.activeElement

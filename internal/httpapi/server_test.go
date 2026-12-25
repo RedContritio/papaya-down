@@ -526,10 +526,24 @@ func TestTaskStreamAndCoverHardening(t *testing.T) {
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/sym-dir/stream", nil), http.StatusForbidden)
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/sym-dir/cover", nil), http.StatusForbidden)
 
-	// Direct path outside outDir rejected
-	tasks.Add(&task.Task{ID: "outside", Status: task.StatusDone, OutDir: outsideDir, Folder: outsideSub, Out: filepath.Join(outsideSub, "video.mp4")})
+	// Direct path outside task OutDir rejected
+	tasks.Add(&task.Task{ID: "outside", Status: task.StatusDone, OutDir: outDir, Folder: outsideSub, Out: filepath.Join(outsideSub, "video.mp4")})
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/outside/stream", nil), http.StatusForbidden)
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/outside/cover", nil), http.StatusForbidden)
+
+	// Completed task in a previous OutDir (after settings changed OutDir) remains playable & serves cover
+	prevOutDir := t.TempDir()
+	prevJobDir := filepath.Join(prevOutDir, "OLD-001")
+	if err := os.MkdirAll(prevJobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prevMP4 := filepath.Join(prevJobDir, "OLD-001.mp4")
+	prevPoster := filepath.Join(prevJobDir, "poster.jpg")
+	writeFixture(t, prevMP4, previewVideo)
+	writeFixture(t, prevPoster, "\xff\xd8\xff\xe0oldposter")
+	tasks.Add(&task.Task{ID: "prev-outdir", Status: task.StatusDone, OutDir: prevOutDir, Folder: prevJobDir, Out: prevMP4})
+	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/prev-outdir/stream", nil), http.StatusOK)
+	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/prev-outdir/cover", nil), http.StatusOK)
 }
 
 func TestCSRFProtection(t *testing.T) {
@@ -1772,5 +1786,87 @@ func TestHandlerCreateTasksBatchOptionsAndManualPause(t *testing.T) {
 				t.Fatalf("error response = %+v, want code=invalid_input", errResp)
 			}
 		})
+	}
+}
+
+func TestPutSettingsPopulatesChannelAndHostScript(t *testing.T) {
+	dir := t.TempDir()
+	hostScript := filepath.Join(dir, "host.js")
+	writeFixture(t, hostScript, "console.log('host');")
+	cfg := config.Default()
+	cfg.Download.OutDir = filepath.Join(dir, "out")
+	a := app.New(app.Options{Config: cfg, StateDir: dir})
+	defer a.Close()
+
+	srv := New(Options{App: a, HostScript: hostScript})
+	handler := srv.HandlerWithChannel(false, ChannelGateway)
+
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"resume_on_start":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := serveRequest(t, handler, req, http.StatusOK)
+
+	var view app.BootstrapView
+	decodeResponse(t, w, &view)
+	if view.Channel != ChannelGateway {
+		t.Fatalf("PUT /api/v1/settings channel = %q, want %q", view.Channel, ChannelGateway)
+	}
+	if !view.HostScript {
+		t.Fatal("PUT /api/v1/settings host_script = false, want true")
+	}
+}
+
+func TestHLSSegmentCachedRangeAndHead(t *testing.T) {
+	t.Setenv("PAPAYA_DOWN_ALLOW_PRIVATE_URLS", "1")
+	payload := append([]byte{0x47}, []byte("0123456789abcdef0123456789abcdef")...)
+	var hits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	client, err := transport.New(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Cache.HLSMaxGB = 1
+	a := app.New(app.Options{Config: cfg, StateDir: t.TempDir(), Client: client})
+	defer a.Close()
+
+	handler := New(Options{App: a}).Handler(false)
+	segURL := "/api/v1/hls/segment?url=" + url.QueryEscape(upstream.URL+"/chunk.ts")
+
+	// First GET populates local cache.
+	w1 := serveRequest(t, handler, httptest.NewRequest(http.MethodGet, segURL, nil), http.StatusOK)
+	if w1.Body.String() != string(payload) {
+		t.Fatalf("GET #1 body mismatch")
+	}
+
+	// Range GET hits local cache via http.ServeContent (206 Partial Content, zero extra upstream hit).
+	rangeReq := httptest.NewRequest(http.MethodGet, segURL, nil)
+	rangeReq.Header.Set("Range", "bytes=1-8")
+	w2 := serveRequest(t, handler, rangeReq, http.StatusPartialContent)
+	if got := w2.Body.String(); got != string(payload[1:9]) {
+		t.Fatalf("Range body = %q, want %q", got, string(payload[1:9]))
+	}
+	if got := w2.Header().Get("Content-Range"); got != "bytes 1-8/33" {
+		t.Fatalf("Content-Range = %q, want bytes 1-8/33", got)
+	}
+	if got := w2.Header().Get("Content-Type"); got != "video/mp2t" {
+		t.Fatalf("Content-Type = %q, want video/mp2t", got)
+	}
+
+	// HEAD hits local cache and returns empty body with Content-Length.
+	w3 := serveRequest(t, handler, httptest.NewRequest(http.MethodHead, segURL, nil), http.StatusOK)
+	if w3.Body.Len() != 0 {
+		t.Fatalf("HEAD body len = %d, want 0", w3.Body.Len())
+	}
+	if got := w3.Header().Get("Content-Length"); got != "33" {
+		t.Fatalf("HEAD Content-Length = %q, want 33", got)
+	}
+	if hits != 1 {
+		t.Fatalf("upstream hits = %d, want 1", hits)
 	}
 }

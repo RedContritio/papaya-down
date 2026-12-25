@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/redcontritio/papaya-down/internal/apperr"
 	"github.com/redcontritio/papaya-down/internal/profile"
@@ -846,4 +847,110 @@ func TestHTMLSearchKindNotFoundFallsBackToKeywordSearch(t *testing.T) {
 	if err != nil || len(resEmpty.Hits) != 0 {
 		t.Fatalf("all-404 result = %+v, err = %v; want empty nil error", resEmpty, err)
 	}
+}
+
+func TestHTMLSearchMultiMirrorBudgetPreferredHostAndEmptyStop(t *testing.T) {
+	t.Run("single mirror keeps default tries and timeout", func(t *testing.T) {
+		var gotReq transport.Request
+		fetch := redirectFetch{getWithURL: func(req transport.Request) ([]byte, string, error) {
+			gotReq = req
+			return []byte(`<article><a href="/v/demo-1"><h2>One</h2></a></article>`), req.URL, nil
+		}}
+		s := newHTMLSearch(profile.Site{
+			ID: "single-budget-test",
+			Search: profile.SearchSpec{
+				Base: "https://only.test",
+				Path: "/search/{query}",
+				Card: profile.Card{Split: "<article>", Link: `href="([^"]+)"`, Title: `<h2>(.*?)</h2>`},
+			},
+		}, fetch, nil, false)
+		if _, err := s.SearchPage(t.Context(), search.Query{Text: "demo"}); err != nil {
+			t.Fatalf("SearchPage: %v", err)
+		}
+		if gotReq.Tries != 3 || gotReq.Timeout != 30*time.Second {
+			t.Fatalf("single-mirror req = (Tries=%d, Timeout=%v), want (3, 30s)", gotReq.Tries, gotReq.Timeout)
+		}
+	})
+
+	t.Run("multi mirror uses Tries=1 Timeout=10s remembers preferred host and stops on empty 200 OK", func(t *testing.T) {
+		var reqs []transport.Request
+		fetch := redirectFetch{getWithURL: func(req transport.Request) ([]byte, string, error) {
+			reqs = append(reqs, req)
+			switch {
+			case strings.HasPrefix(req.URL, "https://m1.multi.test/"):
+				return nil, "", apperr.Wrap(apperr.CodeHTTPStatus, "503", fmt.Errorf("HTTP 503"))
+			case req.URL == "https://m2.multi.test/search/hit":
+				return []byte(`MARKER<article><a href="/v/demo-1"><h2>Hit</h2></a></article>`), req.URL, nil
+			case req.URL == "https://m2.multi.test/search/empty":
+				return []byte(`MARKER<div>no results</div>`), req.URL, nil
+			case strings.HasPrefix(req.URL, "https://m3.multi.test/"):
+				return []byte(`MARKER<article><a href="/v/demo-3"><h2>ShouldNotHit</h2></a></article>`), req.URL, nil
+			default:
+				return nil, "", fmt.Errorf("unexpected %s", req.URL)
+			}
+		}}
+		site := profile.Site{
+			ID: "multi-budget-pref-test",
+			Search: profile.SearchSpec{
+				Base:       "https://m1.multi.test",
+				Hosts:      []string{"m1.multi.test", "m2.multi.test", "m3.multi.test"},
+				Path:       "/search/{query}",
+				PageMarker: "MARKER",
+				Card:       profile.Card{Split: "<article>", Link: `href="([^"]+)"`, Title: `<h2>(.*?)</h2>`},
+			},
+		}
+		s := newHTMLSearch(site, fetch, nil, false)
+
+		// 1st search: m1 fails (503) -> falls back to m2 (succeeds) and remembers m2.
+		res, err := s.SearchPage(t.Context(), search.Query{Text: "hit"})
+		if err != nil || len(res.Hits) != 1 || res.Hits[0].Site != "m2.multi.test" {
+			t.Fatalf("first SearchPage = (%+v, %v)", res, err)
+		}
+		if len(reqs) != 2 {
+			t.Fatalf("first search requests = %d, want 2", len(reqs))
+		}
+		for _, r := range reqs {
+			if r.Tries != 1 || r.Timeout != 10*time.Second {
+				t.Fatalf("multi-mirror req = (Tries=%d, Timeout=%v), want (1, 10s)", r.Tries, r.Timeout)
+			}
+		}
+
+		// 2nd search (empty valid 200 OK with marker): hits preferred host m2 FIRST and stops without probing m1 or m3!
+		reqs = nil
+		resEmpty, err := s.SearchPage(t.Context(), search.Query{Text: "empty"})
+		if err != nil || len(resEmpty.Hits) != 0 {
+			t.Fatalf("empty SearchPage = (%+v, %v)", resEmpty, err)
+		}
+		if len(reqs) != 1 || reqs[0].URL != "https://m2.multi.test/search/empty" {
+			t.Fatalf("second search requests = %+v, want only m2.multi.test", reqs)
+		}
+	})
+
+	t.Run("missing PageMarker fails over to backup mirror", func(t *testing.T) {
+		var urls []string
+		fetch := redirectFetch{getWithURL: func(req transport.Request) ([]byte, string, error) {
+			urls = append(urls, req.URL)
+			if strings.HasPrefix(req.URL, "https://parked.test/") {
+				return []byte(`<html>parked domain</html>`), req.URL, nil
+			}
+			return []byte(`MARKER<article><a href="/v/demo-2"><h2>Good</h2></a></article>`), req.URL, nil
+		}}
+		s := newHTMLSearch(profile.Site{
+			ID: "marker-failover-test",
+			Search: profile.SearchSpec{
+				Base:       "https://parked.test",
+				Hosts:      []string{"parked.test", "healthy.test"},
+				Path:       "/search/{query}",
+				PageMarker: "MARKER",
+				Card:       profile.Card{Split: "<article>", Link: `href="([^"]+)"`, Title: `<h2>(.*?)</h2>`},
+			},
+		}, fetch, nil, false)
+		res, err := s.SearchPage(t.Context(), search.Query{Text: "q"})
+		if err != nil || len(res.Hits) != 1 || res.Hits[0].Site != "healthy.test" {
+			t.Fatalf("marker failover = (%+v, %v)", res, err)
+		}
+		if len(urls) != 2 {
+			t.Fatalf("expected 2 requests (parked -> healthy), got %v", urls)
+		}
+	})
 }

@@ -19,13 +19,13 @@
       </div>
     </div>
     <div v-else class="feature-toolbar">
-      <div class="task-select-summary">{{ t('tasks.selectedCount', { n: selectedIds.size }) }}</div>
+      <div class="task-select-summary">{{ t('tasks.selectedCount', { n: selectedTasks.length }) }}</div>
       <div class="feature-actions">
         <van-button size="small" plain @click="toggleSelectAll">{{ allSelected ? t('tasks.deselectAll') : t('tasks.selectAll') }}</van-button>
         <van-button size="small" type="primary" @click="exitSelect">{{ t('tasks.done') }}</van-button>
       </div>
     </div>
-    <div v-if="filter !== 'active' && tasks.length" class="task-search">
+    <div v-if="tasks.length" class="task-search">
       <input v-model.trim="query" class="token-input" type="search" :aria-label="t('tasks.filterAria')" :placeholder="t('tasks.searchPlaceholder')" />
     </div>
     <div v-if="!visibleTasks.length" class="empty">{{ tasks.length ? t('tasks.emptyMatch') : t('tasks.empty') }}</div>
@@ -139,7 +139,7 @@
             <article v-for="task in section.items" :key="task.id" class="video-card task-done-card"
               :class="{ 'is-selecting': selecting, 'is-selected': selectedIds.has(task.id) }"
               @click="selecting ? toggleSelect(task.id) : null">
-              <button type="button" class="card"
+              <button type="button" class="card task-done-cover-btn"
                 :aria-label="t(selecting ? 'tasks.selectCardAria' : 'tasks.playCardAria', { name: task.title || task.slug || task.url })"
                 @click="selecting ? null : emit('play', task)">
                 <span class="cover">
@@ -157,9 +157,11 @@
                   <span v-if="task.quality" class="badge version">{{ task.quality }}</span>
                   <span v-if="(task.size || task.bytes) > 0" class="badge">{{ fmtBytes(task.size || task.bytes) }}</span>
                 </span>
-                <span class="card-body">
-                  <span class="card-title" @click.stop="selecting ? toggleSelect(task.id) : openTaskDetail(task)">{{ task.title || task.slug || task.url }}</span>
-                </span>
+              </button>
+              <button type="button" class="card-body task-done-title-btn"
+                :aria-label="t(selecting ? 'tasks.selectCardAria' : 'tasks.detailItemAria', { name: task.title || task.slug || task.url })"
+                @click="selecting ? null : openTaskDetail(task)">
+                <span class="card-title">{{ task.title || task.slug || task.url }}</span>
               </button>
               <div class="card-meta" @click="selecting ? null : openTaskDetail(task)">
                 <span class="card-code">{{ task.code || '' }}</span>
@@ -198,7 +200,7 @@
       </section>
     </div>
     <div v-if="selecting" class="task-batch-bar">
-      <span role="status">{{ t('tasks.selectedCount', { n: selectedIds.size }) }}</span>
+      <span role="status">{{ t('tasks.selectedCount', { n: selectedTasks.length }) }}</span>
       <div class="feature-actions">
         <van-button v-if="selectedPausable.length" size="small" plain
           @click="runBatchPause">{{ t('tasks.pauseCount', { n: selectedPausable.length }) }}</van-button>
@@ -227,11 +229,10 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { taskCoverUrl } from '../api'
-import { t, useI18n, translateServerMessage } from '../i18n/index.js'
-import { canonicalUrl, coverUrl, fmtBytes, fmtEta, fmtSpeed, hideImg, taskPct, taskTimeGroup } from '../utils/format'
+import { t, translateServerMessage } from '../i18n/index.js'
+import { coverUrl, fmtBytes, fmtEta, fmtSpeed, hideImg, isFavoritePendingState, isFavoriteState, taskPct, taskTimeGroup } from '../utils/format'
 import { compareDoneByFrecency } from '../utils/taskFrecency'
 
-const { isEn } = useI18n()
 const props = defineProps(['tasks', 'pendingTasks', 'retrying', 'pausingAll', 'resumingAll', 'favoriteUrls', 'pendingFavorites'])
 const emit = defineEmits(['detail', 'play', 'cancel', 'retry', 'prioritize', 'delete', 'toggle-favorite', 'retry-failed',
   'pause-all', 'resume-all', 'batch-cancel', 'batch-retry', 'batch-delete'])
@@ -248,59 +249,6 @@ function taskStatusText(status) {
   const key = statusKeys[status]
   return key ? t(key) : status
 }
-const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-const DAY_MS = 24 * 3600_000
-function pad2(n) {
-  return String(n).padStart(2, '0')
-}
-function localDayStart(d) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
-}
-function localizedTaskTimeGroup(isoTime, nowMs) {
-  if (!isEn.value) return taskTimeGroup(isoTime, nowMs)
-  const ts = Date.parse(isoTime || '')
-  if (Number.isNaN(ts)) return { key: 'unknown', label: t('tasks.timeEarlier') }
-  const now = new Date(nowMs)
-  const d = new Date(ts)
-  const dayDiff = Math.round((localDayStart(now) - localDayStart(d)) / DAY_MS)
-  const y = d.getFullYear()
-  const m = d.getMonth() + 1
-  const day = d.getDate()
-  const h = d.getHours()
-  if (dayDiff <= 0) {
-    return {
-      key: `h:${y}-${pad2(m)}-${pad2(day)}-${pad2(h)}`,
-      label: t('tasks.timeToday', { hour: pad2(h) }),
-    }
-  }
-  if (dayDiff < 7) {
-    let label = y === now.getFullYear() ? `${EN_MONTHS[m - 1]} ${day}` : `${EN_MONTHS[m - 1]} ${day}, ${y}`
-    if (dayDiff === 1) label = t('tasks.timeYesterday')
-    return { key: `d:${y}-${pad2(m)}-${pad2(day)}`, label }
-  }
-  if (dayDiff < 30) {
-    const weekday = (d.getDay() + 6) % 7
-    const mon = new Date(y, m - 1, day - weekday)
-    const sun = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6)
-    const my = mon.getFullYear()
-    const mm = mon.getMonth() + 1
-    const md = mon.getDate()
-    const sm = sun.getMonth() + 1
-    const sd = sun.getDate()
-    const prefix = my !== now.getFullYear() ? `${my} ` : ''
-    return {
-      key: `w:${my}-${pad2(mm)}-${pad2(md)}`,
-      label: `${prefix}${EN_MONTHS[mm - 1]} ${md} – ${EN_MONTHS[sm - 1]} ${sd}`,
-    }
-  }
-  if (dayDiff < 365) {
-    return {
-      key: `m:${y}-${pad2(m)}`,
-      label: y === now.getFullYear() ? EN_MONTHS[m - 1] : `${EN_MONTHS[m - 1]} ${y}`,
-    }
-  }
-  return { key: `y:${y}`, label: `${y}` }
-}
 const filter = ref('all')
 const query = ref('')
 const selecting = ref(false)
@@ -308,13 +256,14 @@ const selectedIds = ref(new Set())
 const groupStates = ref(new Map())
 const coverFallback = ref(new Map())
 const rowSize = ref(4)
-const menuTask = ref(null)
+const menuTaskId = ref('')
+const menuTask = computed(() => (menuTaskId.value ? props.tasks.find(item => item.id === menuTaskId.value) ?? null : null))
 const menuStyle = ref({})
 const menuEl = ref(null)
 const statusPriority = { running: 0, queued: 1, done: 3 }
 
 function closeTaskMenu() {
-  menuTask.value = null
+  menuTaskId.value = ''
 }
 
 function canPlayMenuTask(task) {
@@ -322,7 +271,7 @@ function canPlayMenuTask(task) {
 }
 
 function toggleTaskMenu(task, event) {
-  if (menuTask.value?.id === task.id) {
+  if (menuTaskId.value === task.id) {
     closeTaskMenu()
     return
   }
@@ -334,7 +283,7 @@ function toggleTaskMenu(task, event) {
   menuStyle.value = openUp
     ? { bottom: `${window.innerHeight - rect.top + 4}px`, right: `${right}px` }
     : { top: `${rect.bottom + 4}px`, right: `${right}px` }
-  menuTask.value = task
+  menuTaskId.value = task.id
 }
 
 function runMenuPlay() {
@@ -429,7 +378,6 @@ function hasCardActions(task) {
 }
 const visibleTasks = computed(() => {
   const list = taskGroups.value[filter.value]
-  if (filter.value === 'active') return list
   const term = query.value.toLowerCase()
   if (!term) return list
   return list.filter(t => [t.title, t.code, t.slug, t.url, t.provider].some(v => v?.toLowerCase().includes(term)))
@@ -451,7 +399,7 @@ const groupedSections = computed(() => {
     const nowMs = Date.now()
     const bucketMap = new Map()
     for (const item of doneItems) {
-      const bucket = localizedTaskTimeGroup(item.created || item.finished, nowMs)
+      const bucket = taskTimeGroup(item.created || item.finished, nowMs)
       let group = bucketMap.get(bucket.key)
       if (!group) {
         group = { key: bucket.key, kind: 'done', label: bucket.label, items: [] }
@@ -523,13 +471,12 @@ function toggleGroupPreview(section) {
   setGroupState(section.key, section.state === 'expanded' ? 'preview' : 'expanded')
 }
 
-const renderedTasks = computed(() => renderedSections.value.flatMap(section => section.items))
-const selectedTasks = computed(() => renderedTasks.value.filter(t => selectedIds.value.has(t.id)))
+const selectedTasks = computed(() => visibleTasks.value.filter(t => selectedIds.value.has(t.id)))
 const selectedPausable = computed(() => selectedTasks.value.filter(t => t.status === 'running' || t.status === 'queued'))
 const selectedResumable = computed(() => selectedTasks.value.filter(t => resumableStatuses.includes(t.status)))
-const allSelected = computed(() => renderedTasks.value.length > 0 && selectedTasks.value.length === renderedTasks.value.length)
+const allSelected = computed(() => visibleTasks.value.length > 0 && selectedTasks.value.length === visibleTasks.value.length)
 
-watch(renderedTasks, list => {
+watch(visibleTasks, list => {
   const valid = new Set(list.map(t => t.id))
   const next = new Set([...selectedIds.value].filter(id => valid.has(id)))
   if (next.size !== selectedIds.value.size) selectedIds.value = next
@@ -557,7 +504,7 @@ function toggleSelect(id) {
   selectedIds.value = next
 }
 function toggleSelectAll() {
-  selectedIds.value = allSelected.value ? new Set() : new Set(renderedTasks.value.map(t => t.id))
+  selectedIds.value = allSelected.value ? new Set() : new Set(visibleTasks.value.map(t => t.id))
 }
 function runBatchPause() {
   emit('batch-cancel', selectedPausable.value.map(t => t.id))
@@ -572,14 +519,10 @@ function runBatchDelete() {
   exitSelect()
 }
 function isFavorite(t) {
-  const key = canonicalUrl(t?.url)
-  if (!key) return false
-  if (props.pendingFavorites?.has(key)) return Boolean(props.pendingFavorites.get(key))
-  return Boolean(props.favoriteUrls?.has(key))
+  return isFavoriteState(props.favoriteUrls, props.pendingFavorites, t)
 }
 function isFavoritePending(t) {
-  const key = canonicalUrl(t?.url)
-  return Boolean(key && props.pendingFavorites?.has(key))
+  return isFavoritePendingState(props.pendingFavorites, t)
 }
 watch(() => props.tasks, list => {
   if (!coverFallback.value.size) return

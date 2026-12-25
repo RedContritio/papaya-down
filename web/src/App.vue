@@ -55,17 +55,17 @@
 
       <SearchView ref="searchView" v-show="tab === 'search'" :active="tab === 'search'" v-model:query="searchQ" v-model:group="group" v-model:search-kind="searchKind"
         v-model:active-provider="activeSearchProvider"
-        :boot="boot" :group-choices="groupChoices" :searching="searching || creating || detailLoading" :sections="sections" :tasks="tasks"
-        :pending-pages="pendingSearchPages" :sort="searchSort" :filter="searchFilter" :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :last-query="lastSearchQ"
+        :boot="sites ?? boot" :group-choices="groupChoices" :searching="searching" :sections="sections" :tasks="tasks"
+        :pending-pages="pendingSearchPages" :sort="searchSort" :filter="searchFilter" :undownloaded-only="undownloadedOnly" :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :last-query="lastSearchQ"
         :favorite-urls="favoriteUrls" :pending-favorites="pendingFavorites" :history="history" :history-pending="historyPending"
         @toggle-favorite="toggleSearchFavorite" @remove-history="removeHistory" @clear-history="clearSearchHistory"
         @batch="batchOpen = true" @search="startSearch" @page-change="changeSearchPage"
-        @sort-change="changeSearchSort" @filter-change="changeSearchFilter" @detail="openSearchDetail" @sites="tab = 'sites'"
+        @sort-change="changeSearchSort" @filter-change="changeSearchFilter" @detail="openSearchDetail" @sites="selectTab('sites')"
         @quick-search="quickSearch" @toggle-bookmark="toggleBookmark" @remove-bookmark="removeBookmark" />
       <FavoritesView v-show="tab === 'favorites'" :favorites="favorites" :tasks="tasks" :pending-favorites="pendingFavorites"
         :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :creating="creating" :submit-batch="submitBatch"
         :group-choices="groupChoices" :site-groups="siteGroupByProvider"
-        @search="tab = 'search'"
+        @search="selectTab('search')"
         @detail="openDetail" @toggle-favorite="toggleFavorite" @quick-search="quickSearch" @remove-bookmark="removeBookmark" />
       <TasksView v-show="tab === 'tasks'" :tasks="tasks" :pending-tasks="pendingTasks" :retrying="retryingFailed"
         :pausing-all="pausingAll" :resuming-all="resumingAll"
@@ -82,7 +82,7 @@
 
     <nav class="bottom-nav" :aria-label="t('nav.main')">
       <button v-for="item in tabs" :key="item.id" :class="{ active: tab === item.id }"
-        :aria-current="tab === item.id ? 'page' : undefined" @click="tab = item.id">
+        :aria-current="tab === item.id ? 'page' : undefined" @click="selectTab(item.id)">
         <svg class="nav-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
           stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
           <path :d="item.icon" />
@@ -155,16 +155,16 @@
         :detail="detail" :loading="detailLoading" :error="detailError" :variants="variants" :episodes="episodes"
         :streams="streams" :active-stream-id="activeStreamId" :stream-probing="streamProbing"
         :tasks="tasks" :pending-tasks="pendingTasks" :creating="creating" :series-created="seriesCreated"
-        :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :group="detailSource?.group || group"
-        :favorite="pendingFavorites.get(detailFavoriteKey) ?? favoriteUrls.has(detailFavoriteKey)"
-        :favorite-pending="pendingFavorites.has(detailFavoriteKey)" @toggle-favorite="toggleDetailFavorite"
+        :bookmarks="bookmarks" :pending-bookmarks="pendingBookmarks" :group="detailGroup"
+        :favorite="detailFavorite"
+        :favorite-pending="detailFavoritePending" @toggle-favorite="toggleDetailFavorite"
         @select-stream="selectStream"
         @close="detailOpen = false" @download="startDownload" @retry="retryTask" @retry-detail="retryDetail"
         @play="playTask" @play-online="playOnline" @tasks="viewTasks"
         @quick-search="quickSearch" @toggle-bookmark="toggleBookmark" />
     </transition>
     <VideoPlayer :show="Boolean(playerOpen)" :task="playerTask" :src="playerSrc" :title="playerTitle"
-      :poster="playerPoster" :media-key="playerMediaKey" :qualities="playerQualities" @close="closePlayer" />
+      :poster="playerPoster" :media-key="playerMediaKey" :qualities="playerQualities" @close="closePlayer" @retry="retryTask" />
   </div>
 </template>
 
@@ -177,7 +177,7 @@ import { useDetail } from './composables/useDetail'
 import { useSearch } from './composables/useSearch'
 import { bookmarkKey, findBookmark, normalizeKind } from './utils/bookmarks'
 import { consumeAddLink, stripTokenParam } from './utils/links'
-import { canonicalUrl, coverUrl } from './utils/format'
+import { canonicalUrl, coverUrl, favoriteLookupKey, findFavorite, isFavoritePendingState, isFavoriteState, mediaIdentityKey, mediaSlugKey } from './utils/format'
 import { notify, notifyError } from './utils/notify'
 import { detectHost, setServerChannel, handleAuthCallback, canInstallFFmpeg, installFFmpeg, openMediaFile, copyPath } from './host'
 import { useI18n } from './i18n/index.js'
@@ -220,7 +220,16 @@ function syncTabHistory(id, { push = true } = {}) {
   if (typeof location === 'undefined' || typeof history === 'undefined') return
   const targetPath = tabPathname(id)
   if (location.pathname === targetPath) return
-  const nextUrl = `${targetPath}${location.search}${location.hash}`
+  let nextSearch = ''
+  if (location.search) {
+    const params = new URLSearchParams(location.search)
+    if (params.has('token')) {
+      const kept = new URLSearchParams()
+      kept.set('token', params.get('token') || '')
+      nextSearch = `?${kept.toString()}`
+    }
+  }
+  const nextUrl = `${targetPath}${nextSearch}`
   try {
     if (push) history.pushState(history.state, '', nextUrl)
     else history.replaceState(history.state, '', nextUrl)
@@ -238,6 +247,8 @@ watch(tab, async (next, prev) => {
 })
 
 function onPopState() {
+  if (playerOpen.value) closePlayer()
+  if (detailOpen.value) detailOpen.value = false
   const next = readTabFromLocation()
   if (next === tab.value) return
   syncingFromPopState = true
@@ -264,7 +275,16 @@ const deleteChoiceLabel = computed(() => {
 const allowDeleteFiles = computed(() => boot.value?.settings?.download?.allow_delete_files === true)
 const { addFavorite, deleteFavorite } = useFavoriteMutations()
 const { deleteHistory, clearHistory } = useHistoryMutations()
-const favoriteUrls = computed(() => new Map(favorites.value.map(favorite => [canonicalUrl(favorite.url), favorite])))
+const favoriteUrls = computed(() => {
+  const map = new Map()
+  for (const favorite of favorites.value) {
+    const urlKey = canonicalUrl(favorite.url)
+    if (urlKey) map.set(urlKey, favorite)
+    const slugKey = mediaSlugKey(favorite)
+    if (slugKey && !map.has(slugKey)) map.set(slugKey, favorite)
+  }
+  return map
+})
 const pendingFavorites = ref(new Map())
 const historyPending = ref(false)
 const pendingBookmarks = ref(new Set())
@@ -284,8 +304,6 @@ const playerPoster = computed(() => {
   if (task.status === 'done' && (task.folder || task.out)) return taskCoverUrl(task.id)
   return coverUrl(task)
 })
-const playerMediaKey = computed(() => onlineMedia.value?.mediaKey || (selectedTask.value?.id ? `task:${selectedTask.value.id}` : ''))
-const playerQualities = computed(() => onlineMedia.value?.qualities || [])
 const playerTask = computed(() => {
   const snapshot = selectedTask.value
   if (!snapshot?.id || !taskData.value) return snapshot
@@ -293,7 +311,9 @@ const playerTask = computed(() => {
     ...snapshot, status: 'deleted', out: '', message: t('toast.taskDeleted'),
   }
 })
-const activeTaskCount = computed(() => tasks.value.filter(task => task.status === 'running' || task.status === 'queued').length)
+const playerMediaKey = computed(() => onlineMedia.value?.mediaKey || mediaIdentityKey(playerTask.value || selectedTask.value))
+const playerQualities = computed(() => onlineMedia.value?.qualities || [])
+const activeTaskCount = computed(() => tasks.value.filter(task => task.status !== 'done').length)
 const hostMode = ref('Web')
 const authOpen = ref(false)
 const accessToken = ref('')
@@ -332,6 +352,7 @@ function showCreatedTasks(r) {
   const parts = []
   if (r.created?.length) parts.push(t('toast.tasksAdded', { n: r.created.length }))
   if (r.skipped?.length) parts.push(t('toast.tasksSkipped', { n: r.skipped.length }))
+  if (r.need_streams?.length) parts.push(t('toast.tasksNeedStreams', { n: r.need_streams.length }))
   if (r.failed?.length) parts.push(t('toast.tasksFailed', { n: r.failed.length, msg: translateServerMessage(r.failed[0].message) }))
   if (r.remaining?.length) parts.push(t('toast.tasksRemaining', { n: r.remaining.length }))
   notify(parts.join(t('common.listSep')) || t('toast.tasksNone'))
@@ -344,18 +365,37 @@ const {
   variants, quality, episodes, episodeSel, seriesCreated,
   selectStream, openDetail, openSearchDetail, retryDetail, startDownload, cleanupDetail,
 } = useDetail({
+  tasks,
   creating,
   createTasks,
   showCreatedTasks,
   getLastSearchGroup: () => searchApi?.getLastSearchGroup() || '',
   toastError,
 })
-const detailFavoriteKey = computed(() => {
-  const resolved = canonicalUrl(detail.value?.url)
-  const source = canonicalUrl(detailSource.value?.url)
-  if (favoriteUrls.value.has(source) || pendingFavorites.value.has(source)) return source
-  return resolved
+const detailGroup = computed(() =>
+  detailSource.value?.group ||
+  siteGroupByProvider.value.get(detail.value?.provider || detailSource.value?.provider) ||
+  group.value
+)
+const detailFavoriteMedia = computed(() => {
+  const source = detailSource.value || {}
+  const resolved = detail.value || {}
+  return {
+    ...source,
+    ...resolved,
+    url: resolved.url || source.url || '',
+    provider: resolved.provider || source.provider || '',
+    slug: resolved.slug || source.slug || '',
+  }
 })
+const detailFavorite = computed(() =>
+  isFavoriteState(favoriteUrls.value, pendingFavorites.value, detailFavoriteMedia.value) ||
+  isFavoriteState(favoriteUrls.value, pendingFavorites.value, detailSource.value)
+)
+const detailFavoritePending = computed(() =>
+  isFavoritePendingState(pendingFavorites.value, detailFavoriteMedia.value) ||
+  isFavoritePendingState(pendingFavorites.value, detailSource.value)
+)
 searchApi = useSearch({
   boot,
   groupChoices,
@@ -371,7 +411,7 @@ searchApi = useSearch({
   toastError,
 })
 const {
-  searchQ, searchKind, group, searching, sections, activeSearchProvider, pendingSearchPages, searchView, searchSort, searchFilter, lastSearchQ,
+  searchQ, searchKind, group, searching, sections, activeSearchProvider, pendingSearchPages, searchView, searchSort, searchFilter, undownloadedOnly, lastSearchQ,
   getLastSearchGroup, startSearch, changeSearchSort, changeSearchFilter, changeSearchPage, resetSearch, quickSearch,
 } = searchApi
 
@@ -399,10 +439,11 @@ function toggleBookmark({ query, kind: requestedKind, group: bookmarkGroup = gro
   return runBookmarkAction(query, bookmarkGroup, kind, () => addBookmark({ query, kind, group: bookmarkGroup || undefined }))
 }
 
-async function toggleFavorite(media, key = canonicalUrl(media.url)) {
-  if (!key || pendingFavorites.value.has(key)) return
-  const saved = favoriteUrls.value.get(key)
-  pendingFavorites.value.set(key, !saved)
+async function toggleFavorite(media, key) {
+  const saved = findFavorite(favoriteUrls.value, media)
+  const pendingKey = key || favoriteLookupKey(saved || media)
+  if (!pendingKey || pendingFavorites.value.has(pendingKey)) return
+  pendingFavorites.value.set(pendingKey, !saved)
   try {
     if (saved) {
       await deleteFavorite(saved.id)
@@ -414,7 +455,7 @@ async function toggleFavorite(media, key = canonicalUrl(media.url)) {
   } catch (e) {
     toastError(e)
   } finally {
-    pendingFavorites.value.delete(key)
+    pendingFavorites.value.delete(pendingKey)
   }
 }
 
@@ -423,15 +464,16 @@ function toggleSearchFavorite(hit) {
 }
 
 function toggleDetailFavorite() {
-  const source = detailSource.value
+  const source = detailSource.value || {}
+  const resolved = detail.value || {}
   return toggleFavorite({
     ...source,
-    ...detail.value,
-    group: source.group,
-    version: detail.value.version || source.version,
-    preview: detail.value.preview || source.preview,
-    duration: detail.value.duration || source.duration,
-  }, detailFavoriteKey.value)
+    ...resolved,
+    group: detailGroup.value,
+    version: resolved.version || source.version,
+    preview: resolved.preview || source.preview,
+    duration: resolved.duration || source.duration,
+  })
 }
 
 async function runHistoryAction(action) {
@@ -455,6 +497,8 @@ function clearSearchHistory() {
 }
 
 function showAuthPrompt() {
+  if (playerOpen.value) closePlayer()
+  if (detailOpen.value) detailOpen.value = false
   bootstrapError.value = ''
   authOpen.value = true
   authenticated.value = false
@@ -571,12 +615,16 @@ function confirmDelete(deleteFiles) {
 }
 
 async function runBatchTasks(ids, action, deleteFiles) {
-  if (!ids.length) return
+  const targetIds = ids.filter(id => id && !pendingTasks.value.has(id))
+  if (!targetIds.length) return
+  for (const id of targetIds) pendingTasks.value.set(id, action)
   try {
-    const r = await batchTasksRequest({ action, ids, delete_files: Boolean(deleteFiles) })
+    const r = await batchTasksRequest({ action, ids: targetIds, delete_files: Boolean(deleteFiles) })
     if (r.failed?.length) toastError(r.failed[0].message)
   } catch (e) {
     toastError(e)
+  } finally {
+    for (const id of targetIds) pendingTasks.value.delete(id)
   }
 }
 

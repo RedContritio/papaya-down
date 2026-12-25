@@ -123,22 +123,25 @@ type Runner func(ctx context.Context, t *Task) Result
 
 // Manager 管理任务与 max_tasks 闸门。
 type Manager struct {
-	mu            sync.RWMutex
-	tasks         map[string]*Task
-	cancels       map[string]context.CancelFunc
-	runner        Runner
-	limit         func() int
-	activeRunners int
-	minFreeGB     atomic.Int64
+	mu                  sync.RWMutex
+	cleanupMu           sync.Mutex
+	tasks               map[string]*Task
+	cancels             map[string]context.CancelFunc
+	runner              Runner
+	limit               func() int
+	activeRunners       int
+	postDownloadRunners int
+	minFreeGB           atomic.Int64
 
-	saveMu      sync.Mutex
-	persistPath string
-	rev         uint64
-	savedRev    uint64
-	stopping    bool
-	wg          sync.WaitGroup
-	stopOnce    sync.Once
-	stopCh      chan struct{}
+	saveMu              sync.Mutex
+	persistPath         string
+	rev                 uint64
+	savedRev            uint64
+	lastProgressPersist time.Time
+	stopping            bool
+	wg                  sync.WaitGroup
+	stopOnce            sync.Once
+	stopCh              chan struct{}
 }
 
 // New 创建管理器；limit 动态返回同时运行上限。
@@ -147,10 +150,11 @@ func New(limit func() int) *Manager {
 		limit = func() int { return 2 }
 	}
 	return &Manager{
-		tasks:   map[string]*Task{},
-		cancels: map[string]context.CancelFunc{},
-		limit:   limit,
-		stopCh:  make(chan struct{}),
+		tasks:               map[string]*Task{},
+		cancels:             map[string]context.CancelFunc{},
+		limit:               limit,
+		lastProgressPersist: time.Now(),
+		stopCh:              make(chan struct{}),
 	}
 }
 
@@ -190,8 +194,13 @@ func (m *Manager) AddUnique(t *Task, check func(existing Task) (reason string, p
 	if t.Phase == "" {
 		t.Phase = "queued"
 	}
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.stopping {
+		return nil, Task{}, "服务正在退出"
+	}
 	if check != nil {
 		var dup Task
 		var dupReason string
@@ -238,6 +247,8 @@ func (m *Manager) Add(t *Task) *Task {
 	if t.Phase == "" {
 		t.Phase = "queued"
 	}
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
 	m.mu.Lock()
 	if current := m.tasks[t.ID]; !m.stopping && (current == nil || !current.removing) {
 		m.tasks[t.ID] = t
@@ -377,18 +388,41 @@ func (m *Manager) RemoveWithCleanup(id string, cleanup func(removed Task, remain
 	if finished != nil {
 		<-finished
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
+
+	m.mu.RLock()
+	cur := m.tasks[id]
+	if cur != t {
+		m.mu.RUnlock()
+		return false, nil
+	}
+	removedCopy := *cur
 	remaining := make([]Task, 0, len(m.tasks)-1)
-	for otherID, current := range m.tasks {
+	for otherID, other := range m.tasks {
 		if otherID != id {
-			remaining = append(remaining, *current)
+			remaining = append(remaining, *other)
 		}
 	}
-	err := cleanup(*t, remaining)
+	m.mu.RUnlock()
+
+	var err error
+	if cleanup != nil {
+		err = cleanup(removedCopy, remaining)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tasks[id] != t {
+		return false, err
+	}
 	t.removing = false
+	if err != nil {
+		return false, err
+	}
 	m.removeLocked(id)
-	return true, err
+	return true, nil
 }
 
 func (m *Manager) ClearDone() int {
@@ -509,8 +543,7 @@ func (m *Manager) Prioritize(id string) error {
 		sort.Slice(running, func(i, j int) bool { return taskQueueBefore(running[i], running[j]) })
 		for i := len(running) - 1; i >= 0; i-- {
 			victim := running[i]
-			switch victim.Phase {
-			case "finalize", "remux", "transcode", "meta":
+			if isPostDownloadPhase(victim.Phase) {
 				continue
 			}
 			victim.yielding = true
@@ -693,7 +726,7 @@ func (m *Manager) Update(id string, fn func(*Task)) {
 
 func isPostDownloadPhase(phase string) bool {
 	switch phase {
-	case "finalize", "remux", "transcode", "meta":
+	case "finalize", "remux", "transcode", "meta", "upload":
 		return true
 	default:
 		return false
@@ -701,11 +734,17 @@ func isPostDownloadPhase(phase string) bool {
 }
 
 // Report 更新进度字段；Total==0 且非 incomplete 阶段（如 probe/finalize/remux）保留已有段数与字节数。
-// 当任务进入封装/转码/写元数据等纯本地后处理阶段时，立即释放下载并发额度并触发 Pump。
+// 当任务进入封装/转码/写元数据/上传等后处理阶段时，立即释放下载并发额度并触发 Pump。
+// 仅在关键持久状态变化（Phase/Status/Out/Total）或下载中距上次持久进度 >=30s 时递增落盘版本。
 func (m *Manager) Report(id string, p Progress) {
 	released := false
 	m.mu.Lock()
 	if t, ok := m.tasks[id]; ok {
+		prevPhase := t.Phase
+		prevStatus := t.Status
+		prevOut := t.Out
+		prevTotal := t.Total
+
 		if p.Phase != "" {
 			t.Phase = p.Phase
 		}
@@ -728,9 +767,22 @@ func (m *Manager) Report(id string, p Progress) {
 			if m.activeRunners > 0 {
 				m.activeRunners--
 			}
+			m.postDownloadRunners++
 			released = true
 		}
-		m.rev++
+		durableChanged := t.Phase != prevPhase || t.Status != prevStatus || t.Out != prevOut || t.Total != prevTotal
+		if durableChanged {
+			m.rev++
+			if t.Phase == "download" {
+				m.lastProgressPersist = time.Now()
+			}
+		} else if t.Phase == "download" {
+			now := time.Now()
+			if m.lastProgressPersist.IsZero() || now.Sub(m.lastProgressPersist) >= 30*time.Second {
+				m.rev++
+				m.lastProgressPersist = now
+			}
+		}
 	}
 	m.mu.Unlock()
 	if released {
@@ -738,7 +790,7 @@ func (m *Manager) Report(id string, p Progress) {
 	}
 }
 
-// Pump 按 max_tasks 把排队任务放出去。
+// Pump 按 max_tasks 把排队任务放出去；后处理任务积压达到上限时暂停派发新下载。
 func (m *Manager) Pump() {
 	m.mu.Lock()
 	runner := m.runner
@@ -747,6 +799,11 @@ func (m *Manager) Pump() {
 		return
 	}
 	maxLimit := max(1, m.limit())
+	postCap := max(2, maxLimit)
+	if m.postDownloadRunners >= postCap {
+		m.mu.Unlock()
+		return
+	}
 	var queued []*Task
 	for _, t := range m.tasks {
 		if t.Status == StatusQueued && !t.removing {
@@ -878,7 +935,11 @@ func (m *Manager) execute(ctx context.Context, t *Task, runner Runner) {
 	t.userPaused = false
 	t.finishedRun = nil
 	if !t.slotReleased {
-		m.activeRunners--
+		if m.activeRunners > 0 {
+			m.activeRunners--
+		}
+	} else if m.postDownloadRunners > 0 {
+		m.postDownloadRunners--
 	}
 	t.slotReleased = false
 	close(finished)
@@ -938,7 +999,7 @@ func (m *Manager) Stop() {
 		m.wg.Wait()
 		close(done)
 	}()
-	timeout := time.NewTimer(3 * time.Second)
+	timeout := time.NewTimer(10 * time.Second)
 	defer timeout.Stop()
 	select {
 	case <-done:
@@ -949,7 +1010,7 @@ func (m *Manager) Stop() {
 	_ = m.SaveNow()
 }
 
-// SaveNow 把任务快照原子写入 tasks.json。
+// SaveNow 把任务快照原子写入 tasks.json（经临时文件 fsync + rename 保障掉电安全）。
 func (m *Manager) SaveNow() error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
@@ -972,16 +1033,38 @@ func (m *Manager) SaveNow() error {
 	if err != nil {
 		return err
 	}
-	if dir := filepath.Dir(m.persistPath); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
+	dir := filepath.Dir(m.persistPath)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
-	tmp := m.persistPath + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(m.persistPath)+"-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, m.persistPath); err != nil {
 		return err
 	}
+	cleanupTmp = false
 	m.mu.Lock()
 	if rev > m.savedRev {
 		m.savedRev = rev
@@ -996,7 +1079,7 @@ type corruptTasksError struct{ error }
 func (m *Manager) HasRunning() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.activeRunners > 0 {
+	if m.activeRunners > 0 || m.postDownloadRunners > 0 {
 		return true
 	}
 	for _, t := range m.tasks {
@@ -1074,12 +1157,14 @@ func ParseTasksJSON(b []byte) ([]Task, bool, error) {
 
 // ReplaceAll 在无运行中任务时以备份快照整体替换任务列表并立即落盘。
 func (m *Manager) ReplaceAll(tasks []Task) error {
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
 	m.mu.Lock()
 	if m.stopping {
 		m.mu.Unlock()
 		return errors.New("任务管理器已停止")
 	}
-	if m.activeRunners > 0 {
+	if m.activeRunners > 0 || m.postDownloadRunners > 0 {
 		m.mu.Unlock()
 		return errors.New("有任务正在运行")
 	}

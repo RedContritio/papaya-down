@@ -26,7 +26,7 @@
       </div>
       <div v-if="visibleFavorites.length" class="grid" v-auto-animate>
         <VideoCard v-for="favorite in visibleFavorites" :key="favorite.id" :media="favorite" :tasks="tasks"
-          favorite :pending="pendingFavorites.has(canonicalUrl(favorite.url))"
+          favorite :pending="isFavoritePendingState(pendingFavorites, favorite)"
           @detail="emit('detail', favorite)" @toggle-favorite="emit('toggle-favorite', favorite)" />
       </div>
       <div v-else-if="categoryFavorites.length" class="empty">{{ t('favorites.emptyMatch') }}</div>
@@ -62,7 +62,7 @@ import { computed, ref, watch } from 'vue'
 import VideoCard from './VideoCard.vue'
 import { t } from '../i18n/index.js'
 import { bookmarkKey, bookmarkKinds } from '../utils/bookmarks'
-import { canonicalUrl, findTaskForMedia, formatGroupName } from '../utils/format'
+import { findTaskForMedia, formatGroupName, isFavoritePendingState } from '../utils/format'
 
 const props = defineProps(['favorites', 'tasks', 'pendingFavorites', 'bookmarks', 'pendingBookmarks', 'creating',
   'submitBatch', 'groupChoices', 'siteGroups'])
@@ -155,7 +155,8 @@ const inTaskList = computed(() => new Set(categoryFavorites.value
 const visibleFavorites = computed(() => {
   const term = query.value.toLowerCase()
   return categoryFavorites.value.filter(favorite => {
-    if (filter.value !== 'all' && downloaded.value.has(favorite.id) !== (filter.value === 'downloaded')) return false
+    if (filter.value === 'downloaded' && !downloaded.value.has(favorite.id)) return false
+    if (filter.value === 'undownloaded' && inTaskList.value.has(favorite.id)) return false
     return [favorite.title, favorite.code, favorite.slug].some(value => value?.toLowerCase().includes(term)) || !term
   })
 })

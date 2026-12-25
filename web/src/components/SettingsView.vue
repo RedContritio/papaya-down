@@ -15,7 +15,7 @@
           </div>
           <div class="dir-field">
             <input id="download-outdir" v-model.trim="form.download.outdir" class="path-input"
-              :placeholder="t('settings.outdirPlaceholder')" @input="scheduleDirCheck" @blur="checkDir()" />
+              :placeholder="t('settings.outdirPlaceholder')" @input="scheduleDirCheck" @blur="onOutdirBlur" />
             <button type="button" class="icon-btn" :title="t('settings.chooseDir')" :aria-label="t('settings.chooseDir')"
               :disabled="dirChoosing" @click="chooseDir">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -104,7 +104,7 @@
             {{ k }}{{ t('settings.colon') }}<span :style="{ color: v.ok ? 'var(--ok)' : 'var(--danger)' }">{{ v.ok ? `${v.fps.toFixed(1)} fps / ${v.speed.toFixed(2)}x` : translateServerMessage(v.error) }}</span>
           </div>
         </div>
-        <div class="row"><label>{{ t('settings.metadata') }}</label><van-switch v-model="form.media.metadata" size="20" :aria-label="t('settings.metadata')" /></div>
+        <div class="row"><label>{{ t('settings.metadata') }}</label><van-switch v-model="form.media.metadata" size="20" :aria-label="t('settings.metadata')" @keydown.enter.space.prevent="form.media.metadata = !form.media.metadata" /></div>
         <div class="safety-setting">
           <div class="row">
             <label>{{ t('settings.allowDeleteFiles') }}</label>
@@ -141,8 +141,8 @@
             <label for="cache-hls-max-gb">{{ t('settings.hlsCacheMaxGb') }}</label>
             <input id="cache-hls-max-gb" v-model.number="form.cache.hls_max_gb" type="number" min="0" max="200" step="1" @blur="flushAutoSave" />
           </div>
-          <div class="row"><label>{{ t('settings.nfo') }}</label><van-switch v-model="form.media.nfo" size="20" :aria-label="t('settings.nfo')" /></div>
-          <div class="row"><label>{{ t('settings.remux') }}</label><van-switch v-model="form.media.remux" size="20" :aria-label="t('settings.remux')" /></div>
+          <div class="row"><label>{{ t('settings.nfo') }}</label><van-switch v-model="form.media.nfo" size="20" :aria-label="t('settings.nfo')" @keydown.enter.space.prevent="form.media.nfo = !form.media.nfo" /></div>
+          <div class="row"><label>{{ t('settings.remux') }}</label><van-switch v-model="form.media.remux" size="20" :aria-label="t('settings.remux')" @keydown.enter.space.prevent="form.media.remux = !form.media.remux" /></div>
           <div class="row">
             <label>{{ t('settings.backup') }}</label>
             <span class="cache-row">
@@ -176,8 +176,8 @@
           <div class="row">
             <label>{{ t('settings.diagCacheSize') }}</label>
             <span class="cache-row">
-              <span class="hint">{{ cacheStats ? fmtBytes(cacheStats.total_bytes) : '—' }}</span>
-              <van-button size="small" plain :loading="clearingCache" @click="clearCache">{{ t('settings.clearCache') }}</van-button>
+              <span class="hint">{{ cacheSummary }}</span>
+              <van-button size="small" plain :loading="clearingCache" @click="requestClearCache">{{ t('settings.clearCache') }}</van-button>
             </span>
           </div>
           <div class="row"><label>{{ t('settings.outdir') }}</label><span class="hint">{{ boot.paths.outdir }}</span></div>
@@ -243,6 +243,10 @@
     <ConfirmPopup :show="restoreConfirmOpen" :title="t('settings.restoreTitle')"
       :message="t('settings.restoreConfirm')" :confirm-text="t('settings.restore')" danger
       @cancel="restoreConfirmOpen = false" @confirm="confirmRestoreBackup" />
+    <ConfirmPopup :show="clearCacheConfirmOpen" :title="t('settings.clearCache')"
+      :message="cacheStats?.total_bytes ? t('settings.clearCacheConfirm', { size: fmtBytes(cacheStats.total_bytes) }) : ''"
+      :confirm-text="t('settings.clearCache')" danger
+      @cancel="clearCacheConfirmOpen = false" @confirm="confirmClearCache" />
   </section>
 </template>
 
@@ -251,7 +255,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useQueryClient } from '@tanstack/vue-query'
 import { api, url } from '../api'
 import { useSaveSettings } from '../composables/usePapayaDown'
-import { canInstallFFmpeg, canOpenFolder, copyPath, getHostVersion, openFolder, pickBackupFile, pickDownloadDir } from '../host'
+import { canInstallFFmpeg, canOpenFolder, copyPath, getHostVersion, openFolder, pickBackupDir, pickBackupFile, pickDownloadDir } from '../host'
 import { t, useI18n, translateServerMessage } from '../i18n/index.js'
 import { fmtBytes } from '../utils/format'
 import { notify, notifyError } from '../utils/notify'
@@ -306,6 +310,17 @@ const hwLoading = ref(false)
 const testingProxy = ref(false)
 const cacheStats = ref(null)
 const clearingCache = ref(false)
+const clearCacheConfirmOpen = ref(false)
+const cacheSummary = computed(() => {
+  const stats = cacheStats.value
+  if (!stats) return '—'
+  const total = fmtBytes(stats.total_bytes)
+  const parts = []
+  if (stats.hls_bytes > 0) parts.push(`${t('settings.cacheHls')} ${fmtBytes(stats.hls_bytes)}`)
+  if (stats.preview_bytes > 0) parts.push(`${t('settings.cachePreview')} ${fmtBytes(stats.preview_bytes)}`)
+  if (stats.cover_bytes > 0) parts.push(`${t('settings.cacheCover')} ${fmtBytes(stats.cover_bytes)}`)
+  return parts.length ? `${total} (${parts.join(' · ')})` : total
+})
 const supportsOpenFolder = computed(() => {
   void props.hostMode
   return canOpenFolder()
@@ -361,6 +376,7 @@ const dirBrowseStatus = computed(() => {
 })
 const lanUrls = computed(() => props.boot?.lan_urls || [])
 let checkingPath
+let lastCheckedPath = ''
 let saveTimer
 let autoSaveTimer
 let saveQueued = false
@@ -404,7 +420,7 @@ function typedFieldsSnapshot(settings) {
 }
 
 watch(savedSnapshot, (snapshot, previous) => {
-  if (snapshot && (!previous || draftSnapshot.value === previous || restoringBackup.value)) {
+  if (snapshot && (!previous || (!inFlightSave && draftSnapshot.value === previous) || restoringBackup.value)) {
     form.value = settingsDraft(props.boot.settings)
     lastTypedSnapshot = typedFieldsSnapshot(form.value)
   }
@@ -414,6 +430,7 @@ watch(draftSnapshot, (next, prev) => {
   if (restoringBackup.value) return
   if (!prev || !savedSnapshot.value) return
   if (next === savedSnapshot.value) {
+    if (inFlightSave) saveQueued = true
     clearTimeout(autoSaveTimer)
     saveError.value = null
     lastTypedSnapshot = typedFieldsSnapshot(form.value)
@@ -449,6 +466,7 @@ watch(dirPickerOpen, open => {
 watch(() => form.value.download.outdir, () => {
   clearTimeout(dirCheckTimer)
   checkingPath = undefined
+  lastCheckedPath = ''
   dirChecking.value = false
   dirOk.value = null
   dirCheckResult.value = null
@@ -456,11 +474,11 @@ watch(() => form.value.download.outdir, () => {
 
 watch([() => props.active, () => props.boot?.settings?.download?.outdir], ([active]) => {
   if (active && form.value.download.outdir && dirOk.value === null) checkDir()
-  if (active) loadCacheStats()
+  if (active && expandedPanels.value.includes('diagnostics')) loadCacheStats()
 }, { immediate: true })
 
 watch(expandedPanels, panels => {
-  if (panels.includes('diagnostics')) loadCacheStats()
+  if (props.active && panels.includes('diagnostics')) loadCacheStats()
 })
 
 async function loadCacheStats() {
@@ -469,6 +487,20 @@ async function loadCacheStats() {
   } catch (e) {
     if (e?.code !== 'auth') cacheStats.value = null
   }
+}
+
+function requestClearCache() {
+  if (clearingCache.value) return
+  if (!cacheStats.value || cacheStats.value.total_bytes > 0) {
+    clearCacheConfirmOpen.value = true
+    return
+  }
+  void clearCache()
+}
+
+function confirmClearCache() {
+  clearCacheConfirmOpen.value = false
+  void clearCache()
 }
 
 async function clearCache() {
@@ -627,35 +659,25 @@ function applyRecommend() {
     input.classList.add('value-highlight')
   }
 }
-function validateSettings() {
-  const d = form.value.download || {}
-  if (!String(d.outdir || '').trim()) return 'settings.errMissingOutdir'
-  const maxTasks = Number(d.max_tasks)
-  if (!Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > 8) return 'settings.errMaxTasks'
-  const jobs = Number(d.jobs)
-  if (!Number.isInteger(jobs) || jobs < 1 || jobs > 64) return 'settings.errJobs'
-  const speedLimit = Number(d.speed_limit_kb || 0)
-  if (!Number.isFinite(speedLimit) || speedLimit < 0) return 'settings.errSpeedLimit'
-  const minFree = Number(d.min_free_gb)
-  if (!Number.isInteger(minFree) || minFree < 0) return 'settings.errMinFree'
-  const rawPrefetch = form.value.search?.prefetch_pages
-  const prefetchPages = rawPrefetch === '' || rawPrefetch === null || rawPrefetch === undefined ? NaN : Number(rawPrefetch)
-  if (!Number.isInteger(prefetchPages) || prefetchPages < 0 || prefetchPages > 3) return 'settings.errPrefetchPages'
-  const rawHlsCache = form.value.cache?.hls_max_gb
-  const hlsCacheMaxGb = rawHlsCache === '' || rawHlsCache === null || rawHlsCache === undefined ? NaN : Number(rawHlsCache)
-  if (!Number.isInteger(hlsCacheMaxGb) || hlsCacheMaxGb < 0 || hlsCacheMaxGb > 200) return 'settings.errHlsCacheMaxGb'
-  const proxy = String(d.proxy || '').trim()
-  if (proxy) {
-    try {
-      const u = new URL(proxy)
-      if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) || !u.hostname) {
-        return 'settings.errProxyFormat'
-      }
-    } catch {
-      return 'settings.errProxyFormat'
-    }
+function parseNumberField(raw) {
+  if (raw === '' || raw === null || raw === undefined) return NaN
+  return Number(raw)
+}
+
+function isValidProxy(value) {
+  const proxy = String(value || '').trim()
+  if (!proxy) return true
+  try {
+    const u = new URL(proxy)
+    return ['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) && Boolean(u.hostname)
+  } catch {
+    return false
   }
-  return ''
+}
+
+async function onOutdirBlur() {
+  await checkDir()
+  await flushAutoSave()
 }
 
 function scheduleAutoSave(delay = 450) {
@@ -675,60 +697,167 @@ async function flushAutoSave() {
     saveQueued = true
     return
   }
-  const validationError = validateSettings()
-  if (validationError) {
-    saveError.value = { key: validationError }
-    return
-  }
   const gen = ++saveGen
-  saveError.value = null
-  const run = (async () => {
+  const run = Promise.resolve().then(async () => {
     try {
-      const targetOutdir = form.value.download.outdir
-      if (targetOutdir !== props.boot.settings.download?.outdir) {
-        const ok = await checkDir()
-        if (gen !== saveGen || restoringBackup.value) return
-        if (form.value.download.outdir !== targetOutdir) {
-          scheduleAutoSave(450)
-          return
-        }
-        if (!ok) {
-          saveError.value = dirCheckResult.value?.error
-            ? { text: dirCheckResult.value.error }
-            : { key: 'settings.dirNotWritable' }
-          return
-        }
-      }
-      clearTimeout(saveTimer)
-      saveState.value = ''
+      if (gen !== saveGen || restoringBackup.value) return
+      const saved = settingsDraft(props.boot.settings)
       const submitted = settingsDraft(form.value)
       const submittedLanguages = form.value.languages
-      const download = {
-        ...submitted.download,
+      const patch = {}
+      const errors = []
+
+      if (JSON.stringify(submitted.languages) !== JSON.stringify(saved.languages)) {
+        patch.languages = [...submitted.languages]
+      }
+
+      if (JSON.stringify(submitted.media) !== JSON.stringify(saved.media)) {
+        patch.media = { ...submitted.media }
+      }
+
+      if (submitted.search.prefetch_pages !== saved.search.prefetch_pages) {
+        const prefetchPages = parseNumberField(submitted.search.prefetch_pages)
+        if (Number.isInteger(prefetchPages) && prefetchPages >= 0 && prefetchPages <= 3) {
+          patch.search = { ...submitted.search, prefetch_pages: prefetchPages }
+        } else {
+          errors.push({ key: 'settings.errPrefetchPages' })
+        }
+      }
+
+      if (submitted.cache.hls_max_gb !== saved.cache.hls_max_gb) {
+        const hlsCacheMaxGb = parseNumberField(submitted.cache.hls_max_gb)
+        if (Number.isInteger(hlsCacheMaxGb) && hlsCacheMaxGb >= 0 && hlsCacheMaxGb <= 200) {
+          patch.cache = { ...submitted.cache, hls_max_gb: hlsCacheMaxGb }
+        } else {
+          errors.push({ key: 'settings.errHlsCacheMaxGb' })
+        }
+      }
+
+      const d = submitted.download
+      const sd = saved.download
+      const nextDownload = {
+        ...sd,
         limit: props.boot?.settings?.download?.limit ?? form.value.download.limit ?? 0,
-        speed_limit_kb: submitted.download.speed_limit_kb || 0,
-        min_free_gb: Number(submitted.download.min_free_gb),
       }
-      const search = {
-        ...submitted.search,
-        prefetch_pages: Number(submitted.search.prefetch_pages),
+      let downloadChanged = false
+      const submittedDownloadFields = new Set()
+
+      for (const field of ['quality', 'allow_delete_files']) {
+        if (d[field] !== sd[field]) {
+          nextDownload[field] = d[field]
+          submittedDownloadFields.add(field)
+          downloadChanged = true
+        }
       }
-      const cache = {
-        ...submitted.cache,
-        hls_max_gb: Number(submitted.cache.hls_max_gb),
+      if (d.max_tasks !== sd.max_tasks) {
+        const maxTasks = parseNumberField(d.max_tasks)
+        if (Number.isInteger(maxTasks) && maxTasks >= 1 && maxTasks <= 8) {
+          nextDownload.max_tasks = maxTasks
+          submittedDownloadFields.add('max_tasks')
+          downloadChanged = true
+        } else {
+          errors.push({ key: 'settings.errMaxTasks' })
+        }
       }
-      const { settings } = await save({ ...submitted, download, search, cache })
+      if (d.jobs !== sd.jobs) {
+        const jobs = parseNumberField(d.jobs)
+        if (Number.isInteger(jobs) && jobs >= 1 && jobs <= 64) {
+          nextDownload.jobs = jobs
+          submittedDownloadFields.add('jobs')
+          downloadChanged = true
+        } else {
+          errors.push({ key: 'settings.errJobs' })
+        }
+      }
+      if (d.speed_limit_kb !== sd.speed_limit_kb) {
+        const speedLimit = parseNumberField(d.speed_limit_kb)
+        if (Number.isFinite(speedLimit) && speedLimit >= 0) {
+          nextDownload.speed_limit_kb = speedLimit
+          submittedDownloadFields.add('speed_limit_kb')
+          downloadChanged = true
+        } else {
+          errors.push({ key: 'settings.errSpeedLimit' })
+        }
+      }
+      if (d.min_free_gb !== sd.min_free_gb) {
+        const minFree = parseNumberField(d.min_free_gb)
+        if (Number.isInteger(minFree) && minFree >= 0) {
+          nextDownload.min_free_gb = minFree
+          submittedDownloadFields.add('min_free_gb')
+          downloadChanged = true
+        } else {
+          errors.push({ key: 'settings.errMinFree' })
+        }
+      }
+      if (d.proxy !== sd.proxy) {
+        if (isValidProxy(d.proxy)) {
+          nextDownload.proxy = String(d.proxy || '').trim()
+          submittedDownloadFields.add('proxy')
+          downloadChanged = true
+        } else {
+          errors.push({ key: 'settings.errProxyFormat' })
+        }
+      }
+      if (d.outdir !== sd.outdir) {
+        const targetOutdir = String(d.outdir || '').trim()
+        if (!targetOutdir) {
+          errors.push({ key: 'settings.errMissingOutdir' })
+        } else {
+          const ok = (lastCheckedPath === targetOutdir && dirOk.value !== null)
+            ? Boolean(dirOk.value)
+            : await checkDir()
+          if (gen !== saveGen || restoringBackup.value) return
+          if (form.value.download.outdir !== d.outdir) {
+            scheduleAutoSave(450)
+            return
+          }
+          if (ok) {
+            nextDownload.outdir = targetOutdir
+            submittedDownloadFields.add('outdir')
+            downloadChanged = true
+          } else {
+            errors.push(dirCheckResult.value?.error
+              ? { text: dirCheckResult.value.error }
+              : { key: 'settings.dirNotWritable' })
+          }
+        }
+      }
+
+      if (downloadChanged) patch.download = nextDownload
+
+      if (Object.keys(patch).length === 0) {
+        saveError.value = errors[0] || null
+        return
+      }
+
+      clearTimeout(saveTimer)
+      saveState.value = ''
+      const { settings } = await save(patch)
       if (gen !== saveGen || restoringBackup.value) return
-      if (form.value.languages === submittedLanguages) form.value.languages = settingsDraft(settings).languages
-      for (const section of ['download', 'media', 'search', 'cache']) {
+      if (patch.languages && form.value.languages === submittedLanguages) {
+        form.value.languages = settingsDraft(settings).languages
+      }
+      for (const section of ['media', 'search', 'cache']) {
+        if (!patch[section]) continue
         const draft = form.value[section]
         for (const [field, value] of Object.entries(settings[section] || {})) {
           if (draft[field] === submitted[section][field]) draft[field] = value
         }
       }
+      if (patch.download) {
+        const draft = form.value.download
+        for (const field of submittedDownloadFields) {
+          if (field in (settings.download || {}) && draft[field] === submitted.download[field]) {
+            draft[field] = settings.download[field]
+          }
+        }
+      }
       lastTypedSnapshot = typedFieldsSnapshot(form.value)
-      saveState.value = 'settings.saved'
-      saveTimer = setTimeout(() => { saveState.value = '' }, 1800)
+      saveError.value = errors[0] || null
+      if (!errors.length) {
+        saveState.value = 'settings.saved'
+        saveTimer = setTimeout(() => { saveState.value = '' }, 1800)
+      }
     } catch (e) {
       if (gen !== saveGen || restoringBackup.value) return
       saveError.value = e?.message ? { text: e.message } : { key: 'settings.saveFailed' }
@@ -740,7 +869,7 @@ async function flushAutoSave() {
         if (!restoringBackup.value && gen === saveGen) flushAutoSave()
       }
     }
-  })()
+  })
   inFlightSave = run
   return run
 }
@@ -763,11 +892,13 @@ async function checkDir({ notify = false } = {}) {
       const r = await api('/api/v1/path/check', { path })
       if (checkingPath !== request) return Boolean(r?.ok)
       ok = Boolean(r.ok)
+      lastCheckedPath = path
       dirOk.value = ok
       dirCheckResult.value = r
     } catch (e) {
       if (checkingPath !== request || e.code === 'auth') return false
       ok = false
+      lastCheckedPath = path
       dirOk.value = false
       dirCheckResult.value = { ok: false, error: e.message || '' }
     } finally {
@@ -827,7 +958,7 @@ async function saveBackupToDir(dir) {
 async function exportBackup() {
   if (exportingBackup.value) return
   if (props.hostMode && props.hostMode !== 'Web') {
-    const r = await pickDownloadDir()
+    const r = await pickBackupDir()
     if (r.status === 'path') {
       await saveBackupToDir(r.path)
       return

@@ -647,6 +647,9 @@ func (a *App) RestoreBackupBytes(ctx context.Context, data []byte) (RestoreBacku
 		if a.opts.Client != nil {
 			a.opts.Client.SetRateLimit(nextCfg.Download.SpeedLimitBytesPerSec())
 		}
+		if a.hlsCache != nil {
+			a.hlsCache.SetMaxBytes(int64(nextCfg.Cache.HLSMaxGB) << 30)
+		}
 		a.cfgMu.Unlock()
 
 		rollbacks = append(rollbacks, func() {
@@ -659,6 +662,9 @@ func (a *App) RestoreBackupBytes(ctx context.Context, data []byte) (RestoreBacku
 			}
 			if a.opts.Tasks != nil {
 				a.opts.Tasks.SetMinFreeGB(prevCfg.Download.MinFreeGB)
+			}
+			if a.hlsCache != nil {
+				a.hlsCache.SetMaxBytes(int64(prevCfg.Cache.HLSMaxGB) << 30)
 			}
 			restoreOptionalFile(a.opts.ConfigPath, prevCfgBytes, prevCfgExists, 0o600)
 		})
@@ -745,6 +751,19 @@ func (a *App) RestoreBackupBytes(ctx context.Context, data []byte) (RestoreBacku
 	}
 
 	a.pages.Clear()
+	a.clearAllLiveSessions()
+	if parsedCfg != nil && a.hlsCache != nil {
+		hlsMaxBytes := int64(nextCfg.Cache.HLSMaxGB) << 30
+		hlsDir := filepath.Join(nextCfg.CacheDir(a.StateDir()), "hls")
+		hlsTTL := time.Duration(nextCfg.Cache.HLSTTLDays) * 24 * time.Hour
+		if hlsMaxBytes <= 0 {
+			_ = a.hlsCache.Clear(hlsDir)
+		} else {
+			a.runBackground(func() {
+				a.hlsCache.Prune(hlsDir, hlsTTL)
+			})
+		}
+	}
 	if a.snapshots != nil {
 		a.snapshots.mu.Lock()
 		a.snapshots.items = make(map[string]*resolveSnapshot, 32)

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,9 +11,10 @@ import (
 )
 
 const (
-	s3fifoIndexFile = ".s3fifo.json"
-	s3fifoMaxFreq   = 3
-	s3fifoMaxGhost  = 2048
+	s3fifoIndexFile            = ".s3fifo.json"
+	s3fifoMaxFreq              = 3
+	s3fifoMaxGhost             = 2048
+	defaultDiskCacheFlushDelay = 5 * time.Second
 )
 
 type s3Entry struct {
@@ -31,24 +31,168 @@ type s3State struct {
 	Ghost   []string  `json:"ghost,omitempty"`
 }
 
+type s3Node struct {
+	prev, next *s3Node
+	queue      uint8 // 1 = small, 2 = main
+	ent        s3Entry
+}
+
+type s3List struct {
+	head, tail *s3Node
+	len        int
+	bytes      int64
+}
+
+func (l *s3List) pushBack(n *s3Node, queue uint8) {
+	n.queue = queue
+	n.prev = l.tail
+	n.next = nil
+	if l.tail != nil {
+		l.tail.next = n
+	} else {
+		l.head = n
+	}
+	l.tail = n
+	l.len++
+	l.bytes += n.ent.Size
+}
+
+func (l *s3List) popFront() *s3Node {
+	n := l.head
+	if n == nil {
+		return nil
+	}
+	l.remove(n)
+	return n
+}
+
+func (l *s3List) remove(n *s3Node) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		l.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		l.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+	n.queue = 0
+	l.len--
+	l.bytes -= n.ent.Size
+}
+
+func (l *s3List) reset() {
+	l.head = nil
+	l.tail = nil
+	l.len = 0
+	l.bytes = 0
+}
+
+func (l *s3List) slice() []s3Entry {
+	if l.len == 0 {
+		return nil
+	}
+	out := make([]s3Entry, 0, l.len)
+	for n := l.head; n != nil; n = n.next {
+		out = append(out, n.ent)
+	}
+	return out
+}
+
+type s3GhostNode struct {
+	prev, next *s3GhostNode
+	key        string
+}
+
+type s3GhostList struct {
+	head, tail *s3GhostNode
+	len        int
+}
+
+func (g *s3GhostList) pushBack(n *s3GhostNode) {
+	n.prev = g.tail
+	n.next = nil
+	if g.tail != nil {
+		g.tail.next = n
+	} else {
+		g.head = n
+	}
+	g.tail = n
+	g.len++
+}
+
+func (g *s3GhostList) popFront() *s3GhostNode {
+	n := g.head
+	if n == nil {
+		return nil
+	}
+	g.remove(n)
+	return n
+}
+
+func (g *s3GhostList) remove(n *s3GhostNode) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		g.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		g.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+	g.len--
+}
+
+func (g *s3GhostList) reset() {
+	g.head = nil
+	g.tail = nil
+	g.len = 0
+}
+
+func (g *s3GhostList) slice() []string {
+	if g.len == 0 {
+		return nil
+	}
+	out := make([]string, 0, g.len)
+	for n := g.head; n != nil; n = n.next {
+		out = append(out, n.key)
+	}
+	return out
+}
+
 // diskCache 实现带固定 TTL 的字节限额 S3-FIFO 磁盘缓存（Small 10% + Main 90% + Ghost）。
 // 索引保存在目录内隐藏文件 .s3fifo.json 中，与文件 ModTime 解耦，启动或异常重启时自动与磁盘对账。
 type diskCache struct {
-	mu       sync.Mutex
-	maxBytes int64
-	now      func() time.Time
+	mu         sync.Mutex
+	maxBytes   int64
+	now        func() time.Time
+	flushDelay time.Duration
 
-	dir    string
-	loaded bool
-	small  []s3Entry
-	main   []s3Entry
-	ghost  []string
+	dir          string
+	loaded       bool
+	small        s3List
+	main         s3List
+	entries      map[string]*s3Node
+	ghost        s3GhostList
+	ghostMap     map[string]*s3GhostNode
+	minCreatedAt int64
+
+	dirty      bool
+	flushTimer *time.Timer
+	flushGen   uint64
 }
 
 func newDiskCache(maxBytes int64) *diskCache {
 	return &diskCache{
-		maxBytes: maxBytes,
-		now:      time.Now,
+		maxBytes:   maxBytes,
+		now:        time.Now,
+		flushDelay: defaultDiskCacheFlushDelay,
 	}
 }
 
@@ -69,6 +213,97 @@ func (c *diskCache) currentTime() time.Time {
 	return time.Now()
 }
 
+// Flush 同步将脏索引落盘并取消待执行的延迟写定时器。
+func (c *diskCache) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.flushLocked()
+}
+
+func (c *diskCache) flushLocked() {
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
+	c.flushGen++
+	if !c.dirty || c.dir == "" {
+		c.dirty = false
+		return
+	}
+	c.saveLocked(c.dir)
+	c.dirty = false
+}
+
+func (c *diskCache) markDirtyLocked() {
+	c.dirty = true
+	if c.flushTimer != nil {
+		return
+	}
+	delay := c.flushDelay
+	if delay <= 0 {
+		delay = defaultDiskCacheFlushDelay
+	}
+	c.flushGen++
+	gen := c.flushGen
+	c.flushTimer = time.AfterFunc(delay, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.flushGen != gen {
+			return
+		}
+		c.flushTimer = nil
+		if c.dirty && c.dir != "" {
+			c.saveLocked(c.dir)
+			c.dirty = false
+		}
+	})
+}
+
+func (c *diskCache) trackCreatedAtLocked(createdAt int64) {
+	if createdAt > 0 && (c.minCreatedAt == 0 || createdAt < c.minCreatedAt) {
+		c.minCreatedAt = createdAt
+	}
+}
+
+func (c *diskCache) insertNodeLocked(queue uint8, ent s3Entry) *s3Node {
+	if c.entries == nil {
+		c.entries = make(map[string]*s3Node)
+	}
+	node := &s3Node{ent: ent}
+	if queue == 2 {
+		c.main.pushBack(node, 2)
+	} else {
+		c.small.pushBack(node, 1)
+	}
+	c.entries[ent.Key] = node
+	c.trackCreatedAtLocked(ent.CreatedAt)
+	return node
+}
+
+func (c *diskCache) removeNodeLocked(node *s3Node) {
+	if node == nil {
+		return
+	}
+	if node.queue == 1 {
+		c.small.remove(node)
+	} else if node.queue == 2 {
+		c.main.remove(node)
+	}
+	delete(c.entries, node.ent.Key)
+}
+
+func (c *diskCache) removeGhostLocked(key string) bool {
+	if gnode, ok := c.ghostMap[key]; ok {
+		c.ghost.remove(gnode)
+		delete(c.ghostMap, key)
+		return true
+	}
+	return false
+}
+
 // Touch 记录一次缓存命中并检查 TTL；若条目不存在或已过期（同时清理磁盘文件）返回 false。
 func (c *diskCache) Touch(dir, key string, ttl time.Duration) bool {
 	if dir == "" || key == "" || strings.HasPrefix(key, ".") {
@@ -78,36 +313,33 @@ func (c *diskCache) Touch(dir, key string, ttl time.Duration) bool {
 	defer c.mu.Unlock()
 	c.ensureLoadedLocked(dir, "")
 
-	queue, idx := c.findLocked(key)
-	if queue == 0 {
+	node := c.entries[key]
+	inserted := false
+	if node == nil {
 		st, err := os.Stat(filepath.Join(dir, key))
 		if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 {
 			return false
 		}
-		c.small = append(c.small, s3Entry{
+		node = c.insertNodeLocked(1, s3Entry{
 			Key:       key,
 			Size:      st.Size(),
 			CreatedAt: st.ModTime().UnixNano(),
 		})
-		queue, idx = 1, len(c.small)-1
+		inserted = true
 	}
 
 	now := c.currentTime()
-	var ent *s3Entry
-	if queue == 1 {
-		ent = &c.small[idx]
-	} else {
-		ent = &c.main[idx]
-	}
-	if ttl > 0 && now.Sub(time.Unix(0, ent.CreatedAt)) >= ttl {
-		c.removeIndexEntryLocked(queue, idx)
+	if ttl > 0 && now.Sub(time.Unix(0, node.ent.CreatedAt)) >= ttl {
+		c.removeNodeLocked(node)
 		removeCacheFile(dir, key)
-		c.saveLocked(dir)
+		c.markDirtyLocked()
 		return false
 	}
-	if ent.Freq < s3fifoMaxFreq {
-		ent.Freq++
-		c.saveLocked(dir)
+	if node.ent.Freq < s3fifoMaxFreq {
+		node.ent.Freq++
+		c.markDirtyLocked()
+	} else if inserted {
+		c.markDirtyLocked()
 	}
 	return true
 }
@@ -123,27 +355,27 @@ func (c *diskCache) Put(dir, key string, size int64, ttl time.Duration) {
 
 	now := c.currentTime()
 	createdAt := now.UnixNano()
-	if queue, idx := c.findLocked(key); queue != 0 {
-		var ent *s3Entry
-		if queue == 1 {
-			ent = &c.small[idx]
-		} else {
-			ent = &c.main[idx]
+	if node := c.entries[key]; node != nil {
+		delta := size - node.ent.Size
+		if node.queue == 1 {
+			c.small.bytes += delta
+		} else if node.queue == 2 {
+			c.main.bytes += delta
 		}
-		ent.Size = size
-		ent.CreatedAt = createdAt
-		if ent.Freq < s3fifoMaxFreq {
-			ent.Freq++
+		node.ent.Size = size
+		node.ent.CreatedAt = createdAt
+		if node.ent.Freq < s3fifoMaxFreq {
+			node.ent.Freq++
 		}
-	} else if gIdx := slices.Index(c.ghost, key); gIdx >= 0 {
-		c.ghost = append(c.ghost[:gIdx], c.ghost[gIdx+1:]...)
-		c.main = append(c.main, s3Entry{Key: key, Size: size, CreatedAt: createdAt})
+		c.trackCreatedAtLocked(createdAt)
+	} else if c.removeGhostLocked(key) {
+		c.insertNodeLocked(2, s3Entry{Key: key, Size: size, CreatedAt: createdAt})
 	} else {
-		c.small = append(c.small, s3Entry{Key: key, Size: size, CreatedAt: createdAt})
+		c.insertNodeLocked(1, s3Entry{Key: key, Size: size, CreatedAt: createdAt})
 	}
 
 	c.evictLocked(dir, now, ttl, key)
-	c.saveLocked(dir)
+	c.markDirtyLocked()
 }
 
 // Delete 删除指定条目的索引与磁盘文件。
@@ -156,41 +388,48 @@ func (c *diskCache) Delete(dir, key string) {
 	c.ensureLoadedLocked(dir, "")
 
 	changed := false
-	if queue, idx := c.findLocked(key); queue != 0 {
-		c.removeIndexEntryLocked(queue, idx)
+	if node := c.entries[key]; node != nil {
+		c.removeNodeLocked(node)
 		changed = true
 	}
-	if gIdx := slices.Index(c.ghost, key); gIdx >= 0 {
-		c.ghost = append(c.ghost[:gIdx], c.ghost[gIdx+1:]...)
+	if c.removeGhostLocked(key) {
 		changed = true
 	}
 	removeCacheFile(dir, key)
 	if changed {
-		c.saveLocked(dir)
+		c.markDirtyLocked()
 	}
 }
 
-// Prune 与磁盘文件全量对账，按 TTL 与 S3-FIFO 容量上限淘汰多余文件。
+// Prune 与磁盘文件全量对账，按 TTL 与 S3-FIFO 容量上限淘汰多余文件并同步落盘。
 func (c *diskCache) Prune(dir string, ttl time.Duration) {
 	if dir == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.flushLocked()
 	c.reconcileLocked(dir, "")
 	c.evictLocked(dir, c.currentTime(), ttl, "")
-	c.saveLocked(dir)
+	c.dirty = true
+	c.flushLocked()
 }
 
 // Clear 清空内存队列、索引文件及目录内全部缓存文件。
 func (c *diskCache) Clear(dir string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.small = nil
-	c.main = nil
-	c.ghost = nil
-	c.loaded = false
-	c.dir = dir
+	if c.dir != "" && c.dir != dir {
+		c.flushLocked()
+	} else {
+		if c.flushTimer != nil {
+			c.flushTimer.Stop()
+			c.flushTimer = nil
+		}
+		c.flushGen++
+		c.dirty = false
+	}
+	c.resetStateLocked(dir, false)
 	if dir != "" {
 		if root, err := os.OpenRoot(dir); err == nil {
 			_ = root.Remove(s3fifoIndexFile)
@@ -200,33 +439,37 @@ func (c *diskCache) Clear(dir string) error {
 	return clearCacheDir(dir)
 }
 
+func (c *diskCache) resetStateLocked(dir string, loaded bool) {
+	c.dir = dir
+	c.loaded = loaded
+	c.small.reset()
+	c.main.reset()
+	c.entries = make(map[string]*s3Node)
+	c.ghost.reset()
+	c.ghostMap = make(map[string]*s3GhostNode)
+	c.minCreatedAt = 0
+}
+
 func (c *diskCache) ensureLoadedLocked(dir, excludeUntracked string) {
 	if c.loaded && c.dir == dir {
 		return
+	}
+	if c.loaded && c.dir != "" && c.dir != dir {
+		c.flushLocked()
 	}
 	c.reconcileLocked(dir, excludeUntracked)
 }
 
 func (c *diskCache) reconcileLocked(dir, excludeUntracked string) {
-	c.dir = dir
-	c.loaded = true
-	c.small = nil
-	c.main = nil
-	c.ghost = nil
+	c.resetStateLocked(dir, true)
 
+	var st s3State
 	if b, err := os.ReadFile(filepath.Join(dir, s3fifoIndexFile)); err == nil {
-		var st s3State
-		if json.Unmarshal(b, &st) == nil {
-			c.small = st.Small
-			c.main = st.Main
-			c.ghost = st.Ghost
-		}
+		_ = json.Unmarshal(b, &st)
 	}
 
 	items, err := os.ReadDir(dir)
 	if err != nil {
-		c.small = nil
-		c.main = nil
 		return
 	}
 	type diskMeta struct {
@@ -246,11 +489,12 @@ func (c *diskCache) reconcileLocked(dir, excludeUntracked string) {
 		onDisk[name] = diskMeta{size: info.Size(), modTime: info.ModTime()}
 	}
 
-	seen := make(map[string]bool, len(onDisk))
-	filterQueue := func(in []s3Entry) []s3Entry {
-		out := make([]s3Entry, 0, len(in))
+	loadQueue := func(in []s3Entry, queue uint8) {
 		for _, ent := range in {
-			if ent.Key == "" || seen[ent.Key] {
+			if ent.Key == "" {
+				continue
+			}
+			if _, dup := c.entries[ent.Key]; dup {
 				continue
 			}
 			dm, ok := onDisk[ent.Key]
@@ -264,13 +508,11 @@ func (c *diskCache) reconcileLocked(dir, excludeUntracked string) {
 			if ent.Freq > s3fifoMaxFreq {
 				ent.Freq = s3fifoMaxFreq
 			}
-			seen[ent.Key] = true
-			out = append(out, ent)
+			c.insertNodeLocked(queue, ent)
 		}
-		return out
 	}
-	c.small = filterQueue(c.small)
-	c.main = filterQueue(c.main)
+	loadQueue(st.Small, 1)
+	loadQueue(st.Main, 2)
 
 	// 磁盘上有但索引漏记的文件，按写入时间从旧到新补进 Small 队列。
 	type missingFile struct {
@@ -280,7 +522,7 @@ func (c *diskCache) reconcileLocked(dir, excludeUntracked string) {
 	}
 	var missing []missingFile
 	for name, dm := range onDisk {
-		if !seen[name] && name != excludeUntracked {
+		if _, ok := c.entries[name]; !ok && name != excludeUntracked {
 			missing = append(missing, missingFile{key: name, size: dm.size, modTime: dm.modTime})
 		}
 	}
@@ -291,104 +533,92 @@ func (c *diskCache) reconcileLocked(dir, excludeUntracked string) {
 		return missing[i].modTime.Before(missing[j].modTime)
 	})
 	for _, mf := range missing {
-		c.small = append(c.small, s3Entry{
+		c.insertNodeLocked(1, s3Entry{
 			Key:       mf.key,
 			Size:      mf.size,
 			CreatedAt: mf.modTime.UnixNano(),
 		})
-		seen[mf.key] = true
 	}
 
 	// 去重并裁剪 Ghost（不含当前仍在缓存中的 key）。
-	cleanGhost := make([]string, 0, len(c.ghost))
-	ghostSeen := make(map[string]bool, len(c.ghost))
-	for _, k := range c.ghost {
-		if k == "" || seen[k] || ghostSeen[k] {
+	for _, k := range st.Ghost {
+		if k == "" {
 			continue
 		}
-		ghostSeen[k] = true
-		cleanGhost = append(cleanGhost, k)
+		if _, live := c.entries[k]; live {
+			continue
+		}
+		if _, dup := c.ghostMap[k]; dup {
+			continue
+		}
+		c.pushGhostLocked(k)
 	}
-	if len(cleanGhost) > s3fifoMaxGhost {
-		cleanGhost = cleanGhost[len(cleanGhost)-s3fifoMaxGhost:]
-	}
-	c.ghost = cleanGhost
 }
 
 func (c *diskCache) evictLocked(dir string, now time.Time, ttl time.Duration, protectKey string) {
-	// 1. 先清理已过 TTL 的条目。
-	if ttl > 0 {
-		c.small = c.sweepExpiredLocked(dir, c.small, now, ttl, protectKey)
-		c.main = c.sweepExpiredLocked(dir, c.main, now, ttl, protectKey)
+	// 1. 仅当存在可能已过 TTL 的条目时才执行过期扫描，常规 Put 保持 O(1)。
+	if ttl > 0 && c.minCreatedAt > 0 && now.Sub(time.Unix(0, c.minCreatedAt)) >= ttl {
+		c.minCreatedAt = 0
+		c.sweepExpiredLocked(dir, &c.small, now, ttl, protectKey)
+		c.sweepExpiredLocked(dir, &c.main, now, ttl, protectKey)
 	}
 	if c.maxBytes <= 0 {
 		return
 	}
 
-	smallBytes := sumEntryBytes(c.small)
-	mainBytes := sumEntryBytes(c.main)
 	smallBudget := max(c.maxBytes/10, 1)
-	maxSteps := 4*(len(c.small)+len(c.main)) + 16
+	maxSteps := 4*(c.small.len+c.main.len) + 16
 
-	for steps := 0; smallBytes+mainBytes > c.maxBytes && steps < maxSteps; steps++ {
-		canEvictSmall := len(c.small) > 0 && !(len(c.small) == 1 && c.small[0].Key == protectKey)
-		canEvictMain := len(c.main) > 0 && !(len(c.main) == 1 && c.main[0].Key == protectKey)
+	for steps := 0; c.small.bytes+c.main.bytes > c.maxBytes && steps < maxSteps; steps++ {
+		canEvictSmall := c.small.len > 0 && !(c.small.len == 1 && c.small.head.ent.Key == protectKey)
+		canEvictMain := c.main.len > 0 && !(c.main.len == 1 && c.main.head.ent.Key == protectKey)
 
-		if smallBytes > smallBudget && canEvictSmall {
-			ent := c.small[0]
-			c.small = c.small[1:]
-			smallBytes -= ent.Size
-			if ent.Key == protectKey {
-				c.small = append(c.small, ent)
-				smallBytes += ent.Size
+		if c.small.bytes > smallBudget && canEvictSmall {
+			node := c.small.popFront()
+			if node.ent.Key == protectKey {
+				c.small.pushBack(node, 1)
 				continue
 			}
-			if ent.Freq > 0 {
-				ent.Freq = 0
-				c.main = append(c.main, ent)
-				mainBytes += ent.Size
+			if node.ent.Freq > 0 {
+				node.ent.Freq = 0
+				c.main.pushBack(node, 2)
 			} else {
-				removeCacheFile(dir, ent.Key)
-				c.pushGhostLocked(ent.Key)
+				delete(c.entries, node.ent.Key)
+				removeCacheFile(dir, node.ent.Key)
+				c.pushGhostLocked(node.ent.Key)
 			}
 			continue
 		}
 
 		if canEvictMain {
-			ent := c.main[0]
-			c.main = c.main[1:]
-			mainBytes -= ent.Size
-			if ent.Key == protectKey {
-				c.main = append(c.main, ent)
-				mainBytes += ent.Size
+			node := c.main.popFront()
+			if node.ent.Key == protectKey {
+				c.main.pushBack(node, 2)
 				continue
 			}
-			if ent.Freq > 0 {
-				ent.Freq--
-				c.main = append(c.main, ent)
-				mainBytes += ent.Size
+			if node.ent.Freq > 0 {
+				node.ent.Freq--
+				c.main.pushBack(node, 2)
 			} else {
-				removeCacheFile(dir, ent.Key)
+				delete(c.entries, node.ent.Key)
+				removeCacheFile(dir, node.ent.Key)
 			}
 			continue
 		}
 
 		if canEvictSmall {
-			ent := c.small[0]
-			c.small = c.small[1:]
-			smallBytes -= ent.Size
-			if ent.Key == protectKey {
-				c.small = append(c.small, ent)
-				smallBytes += ent.Size
+			node := c.small.popFront()
+			if node.ent.Key == protectKey {
+				c.small.pushBack(node, 1)
 				continue
 			}
-			if ent.Freq > 0 {
-				ent.Freq--
-				c.small = append(c.small, ent)
-				smallBytes += ent.Size
+			if node.ent.Freq > 0 {
+				node.ent.Freq--
+				c.small.pushBack(node, 1)
 			} else {
-				removeCacheFile(dir, ent.Key)
-				c.pushGhostLocked(ent.Key)
+				delete(c.entries, node.ent.Key)
+				removeCacheFile(dir, node.ent.Key)
+				c.pushGhostLocked(node.ent.Key)
 			}
 			continue
 		}
@@ -396,47 +626,43 @@ func (c *diskCache) evictLocked(dir string, now time.Time, ttl time.Duration, pr
 	}
 }
 
-func (c *diskCache) sweepExpiredLocked(dir string, q []s3Entry, now time.Time, ttl time.Duration, protectKey string) []s3Entry {
-	out := q[:0]
-	for _, ent := range q {
-		if ent.Key != protectKey && now.Sub(time.Unix(0, ent.CreatedAt)) >= ttl {
-			removeCacheFile(dir, ent.Key)
-			continue
+func (c *diskCache) sweepExpiredLocked(dir string, list *s3List, now time.Time, ttl time.Duration, protectKey string) {
+	for node := list.head; node != nil; {
+		next := node.next
+		if node.ent.Key != protectKey && now.Sub(time.Unix(0, node.ent.CreatedAt)) >= ttl {
+			list.remove(node)
+			delete(c.entries, node.ent.Key)
+			removeCacheFile(dir, node.ent.Key)
+		} else {
+			c.trackCreatedAtLocked(node.ent.CreatedAt)
 		}
-		out = append(out, ent)
+		node = next
 	}
-	return out
 }
 
-func (c *diskCache) findLocked(key string) (queue int, idx int) {
-	for i := range c.small {
-		if c.small[i].Key == key {
-			return 1, i
-		}
+func (c *diskCache) findLocked(key string) (queue int, ent *s3Entry) {
+	if node := c.entries[key]; node != nil {
+		return int(node.queue), &node.ent
 	}
-	for i := range c.main {
-		if c.main[i].Key == key {
-			return 2, i
-		}
-	}
-	return 0, -1
-}
-
-func (c *diskCache) removeIndexEntryLocked(queue, idx int) {
-	if queue == 1 {
-		c.small = append(c.small[:idx], c.small[idx+1:]...)
-	} else if queue == 2 {
-		c.main = append(c.main[:idx], c.main[idx+1:]...)
-	}
+	return 0, nil
 }
 
 func (c *diskCache) pushGhostLocked(key string) {
-	if gIdx := slices.Index(c.ghost, key); gIdx >= 0 {
-		c.ghost = append(c.ghost[:gIdx], c.ghost[gIdx+1:]...)
+	if c.ghostMap == nil {
+		c.ghostMap = make(map[string]*s3GhostNode)
 	}
-	c.ghost = append(c.ghost, key)
-	if len(c.ghost) > s3fifoMaxGhost {
-		c.ghost = c.ghost[len(c.ghost)-s3fifoMaxGhost:]
+	if old, ok := c.ghostMap[key]; ok {
+		c.ghost.remove(old)
+		delete(c.ghostMap, key)
+	}
+	node := &s3GhostNode{key: key}
+	c.ghost.pushBack(node)
+	c.ghostMap[key] = node
+	for c.ghost.len > s3fifoMaxGhost {
+		evicted := c.ghost.popFront()
+		if evicted != nil {
+			delete(c.ghostMap, evicted.key)
+		}
 	}
 }
 
@@ -449,9 +675,9 @@ func (c *diskCache) saveLocked(dir string) {
 	}
 	body, err := json.Marshal(s3State{
 		Version: 1,
-		Small:   c.small,
-		Main:    c.main,
-		Ghost:   c.ghost,
+		Small:   c.small.slice(),
+		Main:    c.main.slice(),
+		Ghost:   c.ghost.slice(),
 	})
 	if err != nil {
 		return
@@ -478,14 +704,6 @@ func (c *diskCache) saveLocked(dir string) {
 	if err := os.Rename(tmpName, filepath.Join(dir, s3fifoIndexFile)); err != nil {
 		_ = os.Remove(tmpName)
 	}
-}
-
-func sumEntryBytes(q []s3Entry) int64 {
-	var total int64
-	for _, ent := range q {
-		total += ent.Size
-	}
-	return total
 }
 
 func removeCacheFile(dir, key string) {

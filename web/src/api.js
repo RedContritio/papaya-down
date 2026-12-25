@@ -1,10 +1,7 @@
 import { t } from './i18n/index.js'
+import { resolveBasePath } from './utils/mediaMatch.js'
 
-const BASE = (() => {
-  let p = globalThis.location?.pathname || '/'
-  if (!p.endsWith('/')) p = p.replace(/\/[^/]*$/, '/')
-  return p
-})()
+const BASE = resolveBasePath(globalThis.location?.pathname || '/')
 
 export function url(path) {
   return BASE.replace(/\/+$/, '') + path

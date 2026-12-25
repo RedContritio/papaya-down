@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -341,5 +342,280 @@ func TestTaskLiveSharesPartsDirectlyAndDecryptsAES128(t *testing.T) {
 	outBytes, err := os.ReadFile(filepath.Clean(res.File))
 	if err != nil || !bytes.Equal(outBytes, append(append([]byte(nil), plain0...), plain1...)) {
 		t.Fatalf("final output mismatch: err=%v len=%d", err, len(outBytes))
+	}
+}
+
+func TestPlaybackGateGenPreventsStaleTimerClobber(t *testing.T) {
+	gate := newPlaybackGate(80 * time.Millisecond)
+	defer gate.Close()
+
+	// Rapid enter/release cycles around timer boundary must not close idleCh while second grace window is active.
+	rel1 := gate.Enter()
+	rel1()
+
+	// Re-enter and release with fresh generation.
+	rel2 := gate.Enter()
+	// Verify blocked while active.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	if err := gate.Wait(ctx); err == nil {
+		cancel()
+		t.Fatal("expected Wait blocked during second Enter")
+	}
+	cancel()
+
+	// Simulate stale timer callback checking old gen (gen-1).
+	gate.mu.Lock()
+	staleGen := gate.gen - 1
+	rel2LockedGen := gate.gen
+	gate.mu.Unlock()
+	if staleGen == rel2LockedGen {
+		t.Fatal("expected monotonic gen increment")
+	}
+
+	rel2()
+	// Wait should remain blocked immediately after release (within 80ms grace).
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	if err := gate.Wait(ctx2); err == nil {
+		cancel2()
+		t.Fatal("expected Wait still blocked during grace period")
+	}
+	cancel2()
+
+	// After grace elapses, Wait unblocks cleanly.
+	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel3()
+	if err := gate.Wait(ctx3); err != nil {
+		t.Fatalf("expected Wait to unblock after grace, err=%v", err)
+	}
+}
+
+func TestOpenHLSSegmentRangeHitsLocalCache(t *testing.T) {
+	t.Setenv("PAPAYA_DOWN_ALLOW_PRIVATE_URLS", "1")
+	seg := append([]byte{0x47}, bytes.Repeat([]byte("Z"), 512)...)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write(seg)
+	}))
+	defer srv.Close()
+
+	client, err := transport.New(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Cache.HLSMaxGB = 1
+	a := New(Options{Config: cfg, StateDir: t.TempDir(), Client: client})
+	defer a.Close()
+
+	ctx := context.Background()
+	segURL := srv.URL + "/s0.ts"
+	st1, err := a.OpenHLSSegment(ctx, segURL, "", "")
+	if err != nil {
+		t.Fatalf("OpenHLSSegment #1: %v", err)
+	}
+	_, _ = io.ReadAll(st1.Reader)
+	_ = st1.Close()
+
+	// Even with a Range header, OpenHLSSegment must hit <cache>/hls/ and return an open *os.File + ModTime.
+	st2, err := a.OpenHLSSegment(ctx, segURL, "", "bytes=0-15")
+	if err != nil {
+		t.Fatalf("OpenHLSSegment #2 (Range): %v", err)
+	}
+	defer st2.Close()
+	if st2.File == nil || st2.ModTime.IsZero() {
+		t.Fatalf("expected cached HLSStream with File and ModTime, got File=%v ModTime=%v", st2.File, st2.ModTime)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits = %d, want 1 (Range request should hit local cache)", hits.Load())
+	}
+}
+
+func TestLiveSessionSingleflightActiveLayoutKeyDedupAndDeleteGuard(t *testing.T) {
+	t.Setenv("PAPAYA_DOWN_ALLOW_PRIVATE_URLS", "1")
+
+	key := bytes.Repeat([]byte{0x22}, 16)
+	plain0 := append([]byte{0x47}, bytes.Repeat([]byte("A"), 512)...)
+	plain1 := append([]byte{0x47}, bytes.Repeat([]byte("B"), 512)...)
+	enc0 := encryptAES128PKCS7(t, plain0, key, hls.IVFromSeq(0))
+	enc1 := encryptAES128PKCS7(t, plain1, key, hls.IVFromSeq(1))
+
+	var playlistHits, keyHits, badKeyHits atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/media.m3u8":
+			playlistHits.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-KEY:METHOD=AES-128,URI=\"%s/key.bin\"\n#EXTINF:4,\n%s/seg0.ts\n#EXTINF:4,\n%s/seg1.ts\n#EXT-X-ENDLIST\n", srv.URL, srv.URL, srv.URL)
+		case "/key.bin":
+			keyHits.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			_, _ = w.Write(key)
+		case "/badkey.bin":
+			badKeyHits.Add(1)
+			_, _ = w.Write([]byte("not-16-bytes"))
+		case "/seg0.ts":
+			_, _ = w.Write(enc0)
+		case "/seg1.ts":
+			_, _ = w.Write(enc1)
+		case "/signed-seg0.ts":
+			_, _ = w.Write(plain0)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := transport.New(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	mgr := task.New(func() int { return 1 })
+	defer mgr.Stop()
+	cfg := config.Default()
+	cfg.Download.OutDir = outDir
+	cfg.Download.AllowDeleteFiles = true
+	a := New(Options{Config: cfg, StateDir: t.TempDir(), Client: client, Tasks: mgr})
+	defer a.Close()
+
+	media := resolve.Media{
+		Title:   "Singleflight Demo",
+		Slug:    "sf-demo",
+		URL:     srv.URL + "/watch/sf",
+		Streams: []resolve.Stream{{ID: "s1", URL: srv.URL + "/media.m3u8"}},
+	}
+	mediaRaw, _ := json.Marshal(media)
+	tk := &task.Task{
+		ID: "sf-task", PartsKey: "sf-key", Title: media.Title, Slug: media.Slug,
+		URL: media.URL, OutDir: outDir, Quality: "auto", Layout: "flat",
+		Status: task.StatusPaused, Phase: "paused", Media: mediaRaw,
+	}
+	mgr.Add(tk)
+
+	// 1. Concurrent TaskLivePlaylist calls share one upstream playlist probe (singleflight).
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := a.TaskLivePlaylist(ctx, tk.ID)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent TaskLivePlaylist err: %v", err)
+		}
+	}
+	if playlistHits.Load() != 1 {
+		t.Fatalf("playlistHits = %d, want 1 (singleflight)", playlistHits.Load())
+	}
+
+	// 2. Concurrent encrypted segment fetches deduplicate AES-128 key fetch to 1 hit.
+	segErrs := make(chan error, 2)
+	for _, idx := range []int{0, 1} {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			st, err := a.OpenTaskLiveSegment(ctx, tk.ID, i)
+			if err == nil {
+				_, _ = io.ReadAll(st.Reader)
+				_ = st.Close()
+			}
+			segErrs <- err
+		}(idx)
+	}
+	wg.Wait()
+	close(segErrs)
+	for err := range segErrs {
+		if err != nil {
+			t.Fatalf("concurrent OpenTaskLiveSegment err: %v", err)
+		}
+	}
+	if keyHits.Load() != 1 {
+		t.Fatalf("keyHits = %d, want 1 (key fetch dedup)", keyHits.Load())
+	}
+
+	// 3. Invalid AES-128 key length is rejected and NOT cached in sess.keys.
+	a.liveMu.Lock()
+	sess := a.liveSessions[tk.ID]
+	a.liveMu.Unlock()
+	if sess == nil {
+		t.Fatal("expected cached liveSession")
+	}
+	badURI := srv.URL + "/badkey.bin"
+	if _, err := sess.getKey(ctx, a, badURI); err == nil {
+		t.Fatal("expected invalid key length error")
+	}
+	sess.keyMu.Lock()
+	_, cachedBad := sess.keys[badURI]
+	sess.keyMu.Unlock()
+	if cachedBad {
+		t.Fatal("invalid-length key must not be cached")
+	}
+
+	// 4. SetActivePartsLayout makes liveSession reuse active layout with signed URLs (no extra playlist probe).
+	activeCacheDir := filepath.Join(outDir, "parts", "task_sf-key_active")
+	activeLayout := &download.PartsLayout{
+		CacheDir: activeCacheDir,
+		Playlist: &hls.Playlist{
+			Segments: []hls.Segment{{URL: srv.URL + "/signed-seg0.ts", Duration: 4}},
+		},
+		Segments: []hls.Segment{{URL: srv.URL + "/signed-seg0.ts", Duration: 4}},
+	}
+	a.SetActivePartsLayout(tk.ID, activeLayout)
+	stSigned, err := a.OpenTaskLiveSegment(ctx, tk.ID, 0)
+	if err != nil {
+		t.Fatalf("OpenTaskLiveSegment with active layout: %v", err)
+	}
+	gotSigned, _ := io.ReadAll(stSigned.Reader)
+	_ = stSigned.Close()
+	if !bytes.Equal(gotSigned, plain0) {
+		t.Fatalf("signed seg0 mismatch: len=%d", len(gotSigned))
+	}
+	if playlistHits.Load() != 1 {
+		t.Fatalf("SetActivePartsLayout triggered extra playlist probe: hits=%d", playlistHits.Load())
+	}
+	a.ClearActivePartsLayout(tk.ID)
+
+	// 5. DeleteTask evicts liveSession and sealed write guard prevents resurrecting deleted parts/.
+	if err := a.DeleteTask(tk.ID, true); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	a.liveMu.Lock()
+	_, stillCached := a.liveSessions[tk.ID]
+	a.liveMu.Unlock()
+	if stillCached {
+		t.Fatal("expected liveSession evicted on DeleteTask")
+	}
+	ghostPart := filepath.Join(outDir, "parts", "task_ghost", "00000.ts")
+	a.writeTaskPartIfAllowed(tk.ID, sess, ghostPart, plain0)
+	if _, err := os.Stat(ghostPart); !os.IsNotExist(err) {
+		t.Fatalf("writeTaskPartIfAllowed resurrected part for deleted task: err=%v", err)
+	}
+}
+
+func TestLivePartRejectsOutsideSymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("outside"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "clip.ts")
+	if err := os.Symlink(outside, path); err != nil {
+		t.Skip(err)
+	}
+	sess := liveSession{targetDir: dir}
+	if stream, ok := sess.openLocalPartStream(path, "video/mp2t"); ok {
+		stream.Close()
+		t.Fatal("served external file")
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redcontritio/papaya-down/internal/ffmpeg"
 	"github.com/redcontritio/papaya-down/internal/hls"
 	"github.com/redcontritio/papaya-down/internal/resolve"
 	"github.com/redcontritio/papaya-down/internal/transport"
@@ -1113,4 +1114,419 @@ func TestRunReportsStreamingProgressBeforeSegmentCompletes(t *testing.T) {
 		t.Fatalf("live progress = %+v, completed progress = %+v", observed, completed)
 	}
 	requireDownloadedFile(t, result.File, strings.Repeat(chunk, chunks))
+}
+
+func TestRunFMP4UsesBufferedFinalizeWithoutOnStageReady(t *testing.T) {
+	client, item := newDownloadFixture("")
+	var sawFinalize bool
+	var sawStageOut bool
+	res, err := Run(context.Background(), client, item, Request{OutDir: t.TempDir(), Jobs: 3}, func(p Progress) {
+		if p.Phase == "finalize" {
+			sawFinalize = true
+		}
+		if p.Phase == "download" && p.Out != "" {
+			sawStageOut = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !sawFinalize {
+		t.Fatal("expected fMP4 download without OnStageReady to use finalize concatFiles path")
+	}
+	if sawStageOut {
+		t.Fatal("unexpected progressive staging Out reported when OnStageReady is nil")
+	}
+	requireDownloadedFile(t, res.File, "init|seg0|seg1|seg2|")
+}
+
+func TestPartsDirSealPreventsResurrection(t *testing.T) {
+	// 1. Direct SealPartsDir + WritePartIfActive coordination.
+	partsDir := filepath.Join(t.TempDir(), "parts", "task_a")
+	seg0 := filepath.Join(partsDir, "00000_seg0.ts")
+	seg1 := filepath.Join(partsDir, "00001_seg1.ts")
+	wrote, err := WritePartIfActive(partsDir, seg0, []byte("hello"))
+	if err != nil || !wrote {
+		t.Fatalf("WritePartIfActive before seal = (%v, %v), want (true, nil)", wrote, err)
+	}
+	requireDownloadedFile(t, seg0, "hello")
+
+	SealPartsDir(partsDir)
+	if err := os.RemoveAll(partsDir); err != nil {
+		t.Fatal(err)
+	}
+	wrote, err = WritePartIfActive(partsDir, seg1, []byte("late"))
+	if err != nil || wrote {
+		t.Fatalf("WritePartIfActive after seal = (%v, %v), want (false, nil)", wrote, err)
+	}
+	if _, err := os.Stat(partsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sealed partsDir was resurrected: stat err = %v", err)
+	}
+
+	// 2. download.Run emits OnLayoutReady and seals partsDir on cleanupParts(true).
+	client, item := newDownloadFixture("")
+	outDir := t.TempDir()
+	var gotLayout *PartsLayout
+	_, err = Run(context.Background(), client, item, Request{
+		OutDir:    outDir,
+		Jobs:      2,
+		KeepParts: false,
+		OnLayoutReady: func(layout *PartsLayout) {
+			gotLayout = layout
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if gotLayout == nil || gotLayout.PartsDir == "" || len(gotLayout.Segments) != 3 {
+		t.Fatalf("OnLayoutReady layout = %+v", gotLayout)
+	}
+	lateSeg := SegmentPath(gotLayout.CacheDir, 0, gotLayout.Segments[0].URL)
+	wrote, err = WritePartIfActive(gotLayout.PartsDir, lateSeg, []byte("resurrect"))
+	if err != nil || wrote {
+		t.Fatalf("WritePartIfActive after Run cleanup = (%v, %v), want (false, nil)", wrote, err)
+	}
+	if _, err := os.Stat(gotLayout.PartsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Run partsDir resurrected after cleanup: stat err = %v", err)
+	}
+
+	// 3. Re-running download.Run on the same partsDir unseals it and succeeds.
+	client2, item2 := newDownloadFixture("")
+	if _, err := Run(context.Background(), client2, item2, Request{OutDir: outDir, Jobs: 2}, nil); err != nil {
+		t.Fatalf("second Run after seal failed: %v", err)
+	}
+}
+
+func TestNeedFFmpegConcatInsideSemaphore(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a shell executable")
+	}
+	binDir := t.TempDir()
+	ff := filepath.Join(binDir, "ffmpeg")
+	script := "#!/bin/sh\nfor out; do :; done\nprintf transcoded > \"$out\"\nexit 0\n"
+	if err := os.WriteFile(ff, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ffmpeg.SetOverridePath(ff)
+	t.Cleanup(func() { ffmpeg.SetOverridePath("") })
+
+	// Hold transcodeSem so the fMP4 transcode task must block before concatenating.
+	transcodeSem <- struct{}{}
+	semHeld := true
+	defer func() {
+		if semHeld {
+			<-transcodeSem
+		}
+	}()
+
+	client, item := newDownloadFixture("")
+	outDir := t.TempDir()
+	waitingTranscode := make(chan struct{})
+	var waitingOnce sync.Once
+	var sawConcatEarly sync.Mutex
+	concatBeforeRelease := false
+	semReleased := false
+
+	done := make(chan error, 1)
+	var res Result
+	go func() {
+		var err error
+		res, err = Run(context.Background(), client, item, Request{
+			OutDir:    outDir,
+			Jobs:      2,
+			Transcode: ffmpeg.ModeH264SW,
+		}, func(p Progress) {
+			if p.Phase == "transcode" {
+				waitingOnce.Do(func() { close(waitingTranscode) })
+			}
+			if p.Message == "拼接分片" {
+				sawConcatEarly.Lock()
+				if !semReleased {
+					concatBeforeRelease = true
+				}
+				sawConcatEarly.Unlock()
+			}
+		})
+		done <- err
+	}()
+
+	select {
+	case <-waitingTranscode:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for task to reach transcode phase")
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	root := filepath.Join(outDir, "sample")
+	if temps, err := filepath.Glob(filepath.Join(root, ".*.fmp4")); err != nil || len(temps) != 0 {
+		t.Fatalf("fMP4 temp concat created before transcodeSem acquired: %v, %v", temps, err)
+	}
+	sawConcatEarly.Lock()
+	if concatBeforeRelease {
+		sawConcatEarly.Unlock()
+		t.Fatal("concatToTemp ran before acquiring transcodeSem")
+	}
+	semReleased = true
+	sawConcatEarly.Unlock()
+
+	<-transcodeSem
+	semHeld = false
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not finish after releasing transcodeSem")
+	}
+	requireDownloadedFile(t, res.File, "transcoded")
+	if temps, err := filepath.Glob(filepath.Join(root, ".*.fmp4")); err != nil || len(temps) != 0 {
+		t.Fatalf("leftover fMP4 temp files: %v, %v", temps, err)
+	}
+}
+
+func TestRunFFmpegCanceledReturnsContextErr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a shell executable")
+	}
+	dir := t.TempDir()
+	ff := filepath.Join(dir, "ffmpeg")
+	startedFile := filepath.Join(dir, "started")
+	script := "#!/bin/sh\necho ok > \"" + startedFile + "\"\nexec sleep 10\n"
+	if err := os.WriteFile(ff, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "part.ts")
+	if err := os.WriteFile(src, []byte("tsdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		call func(ctx context.Context, out string) error
+	}{
+		{"runFFmpeg", func(ctx context.Context, out string) error {
+			return runFFmpeg(ctx, ff, src, out, ffmpeg.ModeOff)
+		}},
+		{"runFFmpegParts", func(ctx context.Context, out string) error {
+			return runFFmpegParts(ctx, ff, []string{src}, out, ffmpeg.ModeOff)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(startedFile)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			out := filepath.Join(dir, tc.name+".mp4")
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- tc.call(ctx, out)
+			}()
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(startedFile); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, context.Canceled) || err != context.Canceled {
+					t.Fatalf("%s returned %v, want exact context.Canceled", tc.name, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s hung after cancel", tc.name)
+			}
+			if pending, err := filepath.Glob(filepath.Join(dir, ".*.tmp.mp4")); err != nil || len(pending) != 0 {
+				t.Fatalf("staging files left behind: %v, %v", pending, err)
+			}
+		})
+	}
+}
+
+func TestResolveVariantPlaylistAvoidsRedundantFetches(t *testing.T) {
+	const master = "#EXTM3U\n" +
+		"#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\n1080p.m3u8\n" +
+		"#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720p.m3u8\n" +
+		"#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480\n480p.m3u8\n"
+	const plBody = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+	newClient := func() (*fixtureClient, resolve.Media) {
+		return &fixtureClient{
+				calls: make(map[string]int),
+				bodies: map[string]string{
+					"master.m3u8": master,
+					"1080p.m3u8":  plBody,
+					"720p.m3u8":   plBody,
+					"480p.m3u8":   plBody,
+					"seg0.ts":     "data",
+				},
+			}, resolve.Media{Slug: "multi", Meta: map[string]any{
+				"sources": map[string]any{"master": fixtureBase + "master.m3u8"},
+			}}
+	}
+
+	t.Run("picks requested quality without probing other variants", func(t *testing.T) {
+		client, item := newClient()
+		layout, err := ResolvePartsLayout(context.Background(), client, item, Request{OutDir: t.TempDir(), Quality: "720p"})
+		if err != nil {
+			t.Fatalf("ResolvePartsLayout: %v", err)
+		}
+		if layout.Label != "720p" {
+			t.Fatalf("label = %q, want 720p", layout.Label)
+		}
+		if client.calls["master.m3u8"] != 1 || client.calls["720p.m3u8"] != 1 ||
+			client.calls["1080p.m3u8"] != 0 || client.calls["480p.m3u8"] != 0 {
+			t.Fatalf("unexpected playlist calls: %v", client.calls)
+		}
+	})
+
+	t.Run("Run fetches master and variant once each", func(t *testing.T) {
+		client, item := newClient()
+		res, err := Run(context.Background(), client, item, Request{OutDir: t.TempDir(), Quality: "720p"}, nil)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Quality != "720p" {
+			t.Fatalf("quality = %q, want 720p", res.Quality)
+		}
+		if client.calls["master.m3u8"] != 1 || client.calls["720p.m3u8"] != 1 ||
+			client.calls["1080p.m3u8"] != 0 || client.calls["480p.m3u8"] != 0 {
+			t.Fatalf("unexpected playlist calls: %v", client.calls)
+		}
+	})
+
+	t.Run("falls back to next variant when top fails", func(t *testing.T) {
+		client, item := newClient()
+		delete(client.bodies, "1080p.m3u8")
+		layout, err := ResolvePartsLayout(context.Background(), client, item, Request{OutDir: t.TempDir(), Quality: "auto"})
+		if err != nil {
+			t.Fatalf("ResolvePartsLayout fallback: %v", err)
+		}
+		if layout.Label != "720p" || client.calls["1080p.m3u8"] != 1 || client.calls["720p.m3u8"] != 1 || client.calls["480p.m3u8"] != 0 {
+			t.Fatalf("layout=%+v calls=%v", layout, client.calls)
+		}
+	})
+
+	t.Run("strict quality fails without fetching fallback variants", func(t *testing.T) {
+		client, item := newClient()
+		delete(client.bodies, "1080p.m3u8")
+		_, err := ResolvePartsLayout(context.Background(), client, item, Request{OutDir: t.TempDir(), Quality: "1080p", StrictQuality: true})
+		if err == nil {
+			t.Fatal("expected strict quality error")
+		}
+		if client.calls["720p.m3u8"] != 0 || client.calls["480p.m3u8"] != 0 {
+			t.Fatalf("strict mode probed fallback variants: %v", client.calls)
+		}
+	})
+
+	t.Run("single media playlist fetched once", func(t *testing.T) {
+		client := &fixtureClient{
+			calls:  make(map[string]int),
+			bodies: map[string]string{"single.m3u8": plBody, "seg0.ts": "data"},
+		}
+		item := resolve.Media{Slug: "single", Meta: map[string]any{
+			"sources": map[string]any{"master": fixtureBase + "single.m3u8"},
+		}}
+		if _, err := Run(context.Background(), client, item, Request{OutDir: t.TempDir()}, nil); err != nil {
+			t.Fatalf("Run single: %v", err)
+		}
+		if client.calls["single.m3u8"] != 1 {
+			t.Fatalf("single.m3u8 calls = %d, want 1", client.calls["single.m3u8"])
+		}
+	})
+}
+
+type slowKeyClient struct {
+	*fixtureClient
+	keyDelay time.Duration
+}
+
+func (c slowKeyClient) Get(ctx context.Context, url string, req transport.Request) ([]byte, error) {
+	if strings.HasSuffix(url, "key.bin") {
+		time.Sleep(c.keyDelay)
+	}
+	return c.fixtureClient.Get(ctx, url, req)
+}
+
+func TestRunAES128KeySingleflightAndLengthValidation(t *testing.T) {
+	t.Run("deduplicates concurrent key fetches", func(t *testing.T) {
+		fixture, item, _ := tsDownloadFixture(8)
+		const key = "0123456789abcdef"
+		fixture.bodies["key.bin"] = key
+		var pl strings.Builder
+		pl.WriteString("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n")
+		block, err := aes.NewCipher([]byte(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want strings.Builder
+		for i := range 8 {
+			plain := fmt.Sprintf("segment-%d-body|", i)
+			want.WriteString(plain)
+			iv := hls.IVFromSeq(uint64(i))
+			pad := aes.BlockSize - len(plain)%aes.BlockSize
+			enc := append([]byte(plain), bytes.Repeat([]byte{byte(pad)}, pad)...)
+			cipher.NewCBCEncrypter(block, iv).CryptBlocks(enc, enc)
+			name := fmt.Sprintf("seg%d.ts", i)
+			fixture.bodies[name] = string(enc)
+			fmt.Fprintf(&pl, "#EXTINF:1.0,\n%s\n", name)
+		}
+		pl.WriteString("#EXT-X-ENDLIST\n")
+		fixture.bodies["media.m3u8"] = pl.String()
+
+		client := slowKeyClient{fixtureClient: fixture, keyDelay: 40 * time.Millisecond}
+		res, err := Run(context.Background(), client, item, Request{OutDir: t.TempDir(), Jobs: 8}, nil)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		requireDownloadedFile(t, res.File, want.String())
+		if got := fixture.calls["key.bin"]; got != 1 {
+			t.Fatalf("concurrent key.bin fetches = %d, want 1", got)
+		}
+	})
+
+	t.Run("rejects invalid key length without caching", func(t *testing.T) {
+		client, item := newDownloadFixture("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n")
+		client.bodies["key.bin"] = "<html>error</html>"
+		_, err := Run(context.Background(), client, item, Request{OutDir: t.TempDir(), Jobs: 1, Limit: 1}, nil)
+		if err == nil || !strings.Contains(err.Error(), "AES key 长度异常") {
+			t.Fatalf("Run error = %v, want key length error", err)
+		}
+		if client.calls["key.bin"] < 2 {
+			t.Fatalf("invalid key appears to have been cached: calls = %d", client.calls["key.bin"])
+		}
+	})
+}
+
+func TestTailBufferBoundsStderr(t *testing.T) {
+	tb := newTailBuffer(8 << 10)
+	chunk := strings.Repeat("A", 4096)
+	for range 8 {
+		_, _ = tb.Write([]byte(chunk))
+	}
+	suffix := "FINAL_ERROR_TAIL"
+	_, _ = tb.Write([]byte(suffix))
+	got := tb.String()
+	if len(got) != 8<<10 {
+		t.Fatalf("tailBuffer len = %d, want %d", len(got), 8<<10)
+	}
+	if !strings.HasSuffix(got, suffix) {
+		t.Fatalf("tailBuffer missing suffix %q", suffix)
+	}
+}
+
+func TestLivePartStaysUnderOutputRoot(t *testing.T) {
+	out, outside := t.TempDir(), t.TempDir()
+	dir := filepath.Join(out, "parts")
+	if err := os.Symlink(outside, dir); err != nil {
+		t.Skip(err)
+	}
+	if wrote, err := WritePartInRoot(out, dir, filepath.Join(dir, "seg.ts"), []byte("seg")); wrote || err == nil {
+		t.Fatalf("escaped root: %v %v", wrote, err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "seg.ts")); !os.IsNotExist(err) {
+		t.Fatal("unexpected outside write")
+	}
 }

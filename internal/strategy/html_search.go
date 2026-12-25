@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/redcontritio/papaya-down/internal/apperr"
@@ -21,6 +22,27 @@ import (
 	"github.com/redcontritio/papaya-down/internal/urltool"
 	xhtml "golang.org/x/net/html"
 )
+
+var preferredSearchHosts = struct {
+	mu    sync.RWMutex
+	hosts map[string]string
+}{hosts: map[string]string{}}
+
+func getPreferredSearchHost(key string) string {
+	preferredSearchHosts.mu.RLock()
+	host := preferredSearchHosts.hosts[key]
+	preferredSearchHosts.mu.RUnlock()
+	return host
+}
+
+func setPreferredSearchHost(key, host string) {
+	if key == "" || host == "" {
+		return
+	}
+	preferredSearchHosts.mu.Lock()
+	preferredSearchHosts.hosts[key] = host
+	preferredSearchHosts.mu.Unlock()
+}
 
 type htmlSearch struct {
 	site       profile.Site
@@ -85,11 +107,11 @@ func (h *htmlSearch) SearchPage(ctx context.Context, q search.Query) (search.Pag
 	if q.Text == "" {
 		return result, nil
 	}
-	bases := h.bases()
+	bases, prefKey := h.basesWithKey()
 	if len(bases) == 0 {
 		return result, fmt.Errorf("站点 %s 没有 base 或 hosts", h.site.ID)
 	}
-	page, sawNotFound, err := h.searchPageOnce(ctx, bases, q, result)
+	page, sawNotFound, err := h.searchPageOnce(ctx, bases, prefKey, q, result)
 	if err == nil {
 		return page, nil
 	}
@@ -99,7 +121,7 @@ func (h *htmlSearch) SearchPage(ctx context.Context, q search.Query) (search.Pag
 		if q.Kind != "" && q.Kind != "keyword" && h.pathForKind(q.Kind) != "" && h.path != "" {
 			fallbackQ := q
 			fallbackQ.Kind = ""
-			fbPage, fbNotFound, fbErr := h.searchPageOnce(ctx, bases, fallbackQ, result)
+			fbPage, fbNotFound, fbErr := h.searchPageOnce(ctx, bases, prefKey, fallbackQ, result)
 			if fbErr == nil {
 				return fbPage, nil
 			}
@@ -113,19 +135,16 @@ func (h *htmlSearch) SearchPage(ctx context.Context, q search.Query) (search.Pag
 	return result, err
 }
 
-func (h *htmlSearch) searchPageOnce(ctx context.Context, bases []string, q search.Query, result search.PageResult) (search.PageResult, bool, error) {
+func (h *htmlSearch) searchPageOnce(ctx context.Context, bases []string, prefKey string, q search.Query, result search.PageResult) (search.PageResult, bool, error) {
 	var lastErr error
 	sawNotFound := false
+	multiMirror := len(bases) > 1
 	for _, lang := range h.languages(q) {
-		var empty *search.PageResult
 		for _, base := range bases {
 			if err := ctx.Err(); err != nil {
-				if empty != nil {
-					return *empty, false, nil
-				}
 				return result, false, err
 			}
-			page, err := h.searchBase(ctx, base, q, lang, result)
+			page, err := h.searchBase(ctx, base, multiMirror, q, lang, result)
 			if err != nil {
 				if isHTTPNotFound(err) {
 					sawNotFound = true
@@ -136,15 +155,9 @@ func (h *htmlSearch) searchPageOnce(ctx context.Context, bases []string, q searc
 				lastErr = err
 				continue
 			}
-			if len(page.Hits) > 0 {
-				return page, false, nil
-			}
-			if empty == nil {
-				empty = &page
-			}
-		}
-		if empty != nil {
-			return *empty, false, nil
+			setPreferredSearchHost(prefKey, profile.HostOfURL(base))
+			// 有效 200 OK 响应（含 PageMarker 校验通过的空结果页）不再继续轮询其他镜像。
+			return page, false, nil
 		}
 	}
 	return result, sawNotFound, lastErr
@@ -217,6 +230,11 @@ func optionKeys(options map[string]string, order []string) []string {
 }
 
 func (h *htmlSearch) bases() []string {
+	bases, _ := h.basesWithKey()
+	return bases
+}
+
+func (h *htmlSearch) basesWithKey() ([]string, string) {
 	seen := map[string]bool{}
 	out := make([]string, 0, 4)
 	add := func(u string) {
@@ -235,7 +253,23 @@ func (h *htmlSearch) bases() []string {
 	for _, host := range h.site.Search.Hosts {
 		add("https://" + strings.TrimSpace(host))
 	}
-	return out
+	prefKey := "bases:" + strings.Join(out, "|")
+	if h.site.ID != "" {
+		prefKey = "id:" + h.site.ID
+	}
+	if len(out) > 1 {
+		if pref := getPreferredSearchHost(prefKey); pref != "" {
+			for i := 1; i < len(out); i++ {
+				if strings.EqualFold(profile.HostOfURL(out[i]), pref) {
+					preferred := out[i]
+					copy(out[1:i+1], out[0:i])
+					out[0] = preferred
+					break
+				}
+			}
+		}
+	}
+	return out, prefKey
 }
 
 func (h *htmlSearch) languages(q search.Query) []string {
@@ -295,7 +329,7 @@ func (h *htmlSearch) splitLanguage(path string) (string, string) {
 	return "", path
 }
 
-func (h *htmlSearch) searchBase(ctx context.Context, base string, q search.Query, lang string, result search.PageResult) (search.PageResult, error) {
+func (h *htmlSearch) searchBase(ctx context.Context, base string, multiMirror bool, q search.Query, lang string, result search.PageResult) (search.PageResult, error) {
 	u := h.urlFor(base, q, lang)
 	if u == nil {
 		return result, fmt.Errorf("无效的搜索路径: %s", base)
@@ -303,7 +337,13 @@ func (h *htmlSearch) searchBase(ctx context.Context, base string, q search.Query
 	params := u.Query()
 	sortParam := optionParam(h.site.Search.SortParam, "sort")
 	filterParam := optionParam(h.site.Search.FilterParam, "filters")
-	opts := transport.Request{URL: u.String(), Referer: refererFor(h.cat, h.site, base), Tries: 3, Timeout: 30 * time.Second}
+	tries := 3
+	timeout := 30 * time.Second
+	if multiMirror {
+		tries = 1
+		timeout = 10 * time.Second
+	}
+	opts := transport.Request{URL: u.String(), Referer: refererFor(h.cat, h.site, base), Tries: tries, Timeout: timeout}
 	body, final, err := fetchPage(ctx, h.fetch, opts)
 	if err != nil {
 		return result, err

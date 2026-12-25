@@ -1,4 +1,5 @@
 import { api, url } from '../api'
+import { t } from '../i18n/index.js'
 import { copyPath, pickFileBlob } from './web'
 
 const sitePackTypes = ['.yaml', '.yml', '.zip']
@@ -40,7 +41,7 @@ export function setServerChannel(ch) {
 
 export async function pickSitePackFile() {
   if (activeHost?.pickFile) {
-    const r = await activeHost.pickFile(sitePackTypes, '选择站点包')
+    const r = await activeHost.pickFile(sitePackTypes, t('host.pickSitePack'))
     if (r && r.status !== 'fallback') return r
   }
   return pickFileBlob(sitePackTypes)
@@ -48,14 +49,19 @@ export async function pickSitePackFile() {
 
 export async function pickBackupFile() {
   if (activeHost?.pickFile) {
-    const r = await activeHost.pickFile(['.zip'], '选择备份文件')
+    const r = await activeHost.pickFile(['.zip'], t('host.pickBackupFile'))
     if (r && r.status !== 'fallback') return r
   }
   return pickFileBlob(['.zip'])
 }
 
+export function pickBackupDir() {
+  if (activeHost?.pickDirectory) return activeHost.pickDirectory(t('settings.dirPickerBackupTitle'), { purpose: 'backup' })
+  return { status: 'browse' }
+}
+
 export function pickDownloadDir() {
-  if (activeHost?.pickDirectory) return activeHost.pickDirectory('选择下载目录')
+  if (activeHost?.pickDirectory) return activeHost.pickDirectory(t('host.pickDownloadDir'), { purpose: 'download' })
   return { status: 'browse' }
 }
 

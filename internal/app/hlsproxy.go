@@ -3,9 +3,11 @@ package app
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -19,6 +21,8 @@ var hlsURIAttrRe = regexp.MustCompile(`URI="([^"]+)"`)
 
 // HLSStream 是一段正在代理回传的上游或本地缓存 HLS 分片或密钥流。
 type HLSStream struct {
+	File          *os.File
+	ModTime       time.Time
 	Upstream      *http.Response
 	Reader        io.Reader
 	Closer        io.Closer
@@ -32,6 +36,9 @@ func (s *HLSStream) Close() error {
 	}
 	if s.Closer != nil {
 		return s.Closer.Close()
+	}
+	if s.File != nil {
+		return s.File.Close()
 	}
 	if s.Upstream == nil {
 		return nil
@@ -136,13 +143,22 @@ func (a *App) OpenHLSSegment(ctx context.Context, rawURL, referer, rangeHeader s
 	if err != nil {
 		return nil, err
 	}
-	if rangeHeader == "" {
-		if f, size, ok := a.openHLSCacheFile(rawURL); ok {
-			reader := bufio.NewReader(f)
-			head, _ := reader.Peek(16)
-			ctype := sniffHLSSegmentType(head, "")
-			return &HLSStream{Reader: reader, Closer: f, ContentType: ctype, ContentLength: size}, nil
+	if f, size, modTime, ok := a.openHLSCacheFile(rawURL); ok {
+		var head [16]byte
+		n, readErr := f.ReadAt(head[:min(16, int(size))], 0)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			_ = f.Close()
+			return nil, apperr.Wrap(apperr.CodeIO, "读取缓存分片失败", readErr)
 		}
+		ctype := sniffHLSSegmentType(head[:n], "")
+		return &HLSStream{
+			File:          f,
+			ModTime:       modTime,
+			Reader:        f,
+			Closer:        f,
+			ContentType:   ctype,
+			ContentLength: size,
+		}, nil
 	}
 	if a.opts.Client == nil {
 		return nil, apperr.New(apperr.CodeInternal, "传输层未初始化")
@@ -153,7 +169,7 @@ func (a *App) OpenHLSSegment(ctx context.Context, rawURL, referer, rangeHeader s
 		headers["Range"] = rangeHeader
 	}
 	resp, err := a.opts.Client.DoStream(ctx, transport.Request{
-		URL: rawURL, Referer: sanitizeReferer(referer), Headers: headers, Timeout: 60 * time.Second,
+		URL: rawURL, Referer: sanitizeReferer(referer), Headers: headers, Tries: 2, Timeout: 60 * time.Second,
 	})
 	if err != nil {
 		release()
@@ -177,7 +193,12 @@ func (a *App) OpenHLSSegment(ctx context.Context, rawURL, referer, rangeHeader s
 	}
 	var head []byte
 	if peekSize > 0 {
-		head, _ = reader.Peek(peekSize)
+		var peekErr error
+		head, peekErr = reader.Peek(peekSize)
+		if peekErr != nil && !errors.Is(peekErr, io.EOF) {
+			_ = body.Close()
+			return nil, mediaFetchError("读取分片失败", peekErr)
+		}
 	}
 	ctype := sniffHLSSegmentType(head, resp.Header.Get("Content-Type"))
 	return &HLSStream{Upstream: resp, Reader: reader, Closer: body, ContentType: ctype, ContentLength: resp.ContentLength}, nil

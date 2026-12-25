@@ -99,7 +99,7 @@
         </div>
       </div>
     </section>
-    <div v-if="boot && boot.sites.length === 0" class="empty">
+    <div v-if="boot && (boot.sites?.length ?? 0) === 0" class="empty">
       <p>{{ t('search.noSites') }}</p>
       <van-button type="primary" @click="emit('sites')">{{ t('search.importSites') }}</van-button>
     </div>
@@ -115,7 +115,7 @@
       <div class="search-result-tools">
         <div class="chips" role="group" :aria-label="t('search.filterGroup')">
           <button v-for="[id, label] in filters" :key="id" type="button" class="chip"
-            :class="{ active: filter === id }" :aria-pressed="filter === id" @click="emit('filter-change', id)">{{ label }}</button>
+            :class="{ active: isFilterActive(id) }" :aria-pressed="isFilterActive(id)" @click="emit('filter-change', id)">{{ label }}</button>
         </div>
         <select v-if="activeSection.available_sorts?.length" :value="activeSort" :aria-label="t('search.sort.label')"
           @change="emit('sort-change', $event.target.value)">
@@ -125,8 +125,8 @@
       <div v-if="activeSection.error" class="err" role="alert">{{ translateServerMessage(activeSection.error) }}</div>
       <div v-if="visibleResults.length" :key="`${activeSection.provider}:${activeSection.page}`" class="grid" v-auto-animate>
         <VideoCard v-for="hit in visibleResults" :key="hit.url" :media="hit" :tasks="tasks"
-          :favorite="pendingFavorites.get(canonicalUrl(hit.url)) ?? favoriteUrls.has(canonicalUrl(hit.url))"
-          :pending="pendingFavorites.has(canonicalUrl(hit.url))"
+          :favorite="isFavoriteState(favoriteUrls, pendingFavorites, hit)"
+          :pending="isFavoritePendingState(pendingFavorites, hit)"
           @detail="emit('detail', hit)" @toggle-favorite="emit('toggle-favorite', hit)" />
       </div>
       <div v-else-if="!activeSection.error" class="hint">{{ t('search.noResults') }}</div>
@@ -178,7 +178,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { t, translateServerMessage } from '../i18n/index.js'
 import { bookmarkableQuery, bookmarkKey, bookmarkKinds, findBookmark, findHistoryBookmark, inferBookmarkKind, searchModes } from '../utils/bookmarks'
-import { canonicalUrl, formatGroupName } from '../utils/format'
+import { formatGroupName, isFavoritePendingState, isFavoriteState } from '../utils/format'
 import { matchesSearchFilter } from '../utils/searchFilters'
 import VideoCard from './VideoCard.vue'
 
@@ -194,7 +194,7 @@ const MODE_PLACEHOLDER_KEYS = {
   director: 'search.placeholder.director',
 }
 
-const props = defineProps(['active', 'boot', 'groupChoices', 'searching', 'sections', 'tasks', 'pendingPages', 'sort', 'filter',
+const props = defineProps(['active', 'boot', 'groupChoices', 'searching', 'sections', 'tasks', 'pendingPages', 'sort', 'filter', 'undownloadedOnly',
   'bookmarks', 'pendingBookmarks', 'lastQuery', 'favoriteUrls', 'pendingFavorites', 'history', 'historyPending'])
 const emit = defineEmits(['batch', 'search', 'sites', 'detail', 'page-change', 'sort-change', 'filter-change', 'quick-search', 'toggle-bookmark', 'remove-bookmark',
   'toggle-favorite', 'remove-history', 'clear-history'])
@@ -241,20 +241,32 @@ const filters = computed(() => [
   ...sectionFilterOptions.value.map(opt => [opt.id, opt.label || opt.id]),
   ['undownloaded', t('search.filter.undownloaded')],
 ])
+function isFilterActive(id) {
+  if (id === 'undownloaded') return Boolean(props.undownloadedOnly)
+  if (id === 'all') {
+    if (sectionFilterOptions.value.length === 0) return !props.undownloadedOnly
+    return props.filter === 'all'
+  }
+  return props.filter === id
+}
 const sortChoices = computed(() => ['', ...(activeSection.value?.available_sorts || []).filter(Boolean)])
 const activeSort = computed(() => sortChoices.value.includes(props.sort) ? props.sort : '')
 const pagePending = computed(() => props.pendingPages.has(activeSection.value?.provider))
 const visibleResults = computed(() => {
   const section = activeSection.value
   if (!section) return []
-  const opt = sectionFilterOptions.value.find(item => item.id === props.filter)
-  if (props.filter === 'undownloaded' || !section.server_filtered) {
-    return section.results.filter(hit => matchesSearchFilter(hit, props.filter, props.tasks, opt))
+  let list = section.results
+  if (props.filter && props.filter !== 'all' && !section.server_filtered) {
+    const opt = sectionFilterOptions.value.find(item => item.id === props.filter)
+    list = list.filter(hit => matchesSearchFilter(hit, props.filter, props.tasks, opt))
   }
-  return section.results
+  if (props.undownloadedOnly) {
+    list = list.filter(hit => matchesSearchFilter(hit, 'undownloaded', props.tasks))
+  }
+  return list
 })
 
-watch([group, searchQ, searchKind], () => { activeProvider.value = '' })
+watch(group, () => { activeProvider.value = '' })
 watch(() => activeSection.value?.provider, () => { jumpPage.value = '' })
 
 function changePage(page) {
@@ -268,7 +280,7 @@ function onKeyDown(event) {
   if (event.target?.closest?.('input, textarea, select, [contenteditable]')) return
   const section = activeSection.value
   if (!section || pagePending.value) return
-  const overlays = document.querySelectorAll('.detail-page, .van-popup, .van-dialog')
+  const overlays = document.querySelectorAll('.detail-page, .player-shell, .van-popup, .van-dialog')
   if (Array.from(overlays).some(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible')) return
 
   const { page, total_pages, has_more } = section
@@ -324,9 +336,22 @@ const historyEntries = computed(() => visibleHistory.value.map(item => {
   }
 }))
 const currentQuery = computed(() => bookmarkableQuery(searchQ.value.trim() || props.lastQuery))
-const currentBookmark = computed(() => findBookmark(props.bookmarks, currentQuery.value, group.value, searchKind.value))
-const currentBookmarkPending = computed(() => props.pendingBookmarks.has(
-  bookmarkKey(currentQuery.value, group.value, currentBookmark.value?.kind ?? searchKind.value)))
+const currentBookmark = computed(() => {
+  const q = currentQuery.value
+  if (!q) return undefined
+  const exact = findBookmark(props.bookmarks, q, group.value, searchKind.value)
+  if (exact) return exact
+  const normQ = q.trim().toLowerCase()
+  const normG = (group.value || '').trim().toLowerCase()
+  return props.bookmarks.find(b =>
+    (b.query || '').trim().toLowerCase() === normQ &&
+    (b.group || '').trim().toLowerCase() === normG,
+  )
+})
+const currentBookmarkPending = computed(() => {
+  if (!currentQuery.value) return false
+  return bookmarkKindKeys.some(kind => props.pendingBookmarks.has(bookmarkKey(currentQuery.value, group.value, kind)))
+})
 const suggestedKind = computed(() => searchKind.value === 'keyword' ? inferBookmarkKind(currentQuery.value) : searchKind.value)
 watch([currentQuery, group, searchKind], () => { choosingKind.value = false })
 watch(() => visibleBookmarks.value.length, count => { if (!count) managing.value = false })

@@ -240,6 +240,11 @@ button { font: inherit; }
   overflow: hidden;
 }
 .video-card .card { flex: 1 1 auto; }
+.video-card .task-done-cover-btn { flex: none; }
+.task-done-title-btn {
+  flex: 1 1 auto; appearance: none; border: 0; background: transparent;
+  font: inherit; color: inherit; width: 100%; text-align: left; cursor: pointer;
+}
 .favorite-toggle {
   display: inline-grid; place-items: center; min-width: 38px; min-height: 38px;
   border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2);
@@ -574,6 +579,11 @@ button { font: inherit; }
 .site-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
 .site-actions .hint { margin-top: 0; }
 .site-actions .van-button { padding-inline: 12px; white-space: nowrap; }
+.import-result-bar {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 8px; margin-bottom: 12px;
+}
+.import-result-close { width: 24px; height: 24px; flex: none; font-size: 16px; line-height: 1; }
 .site-info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .site-top .van-tag { flex: none; white-space: nowrap; }
 .site-name { font-weight: 600; line-height: 1.3; }
@@ -755,6 +765,7 @@ button { font: inherit; }
   flex-direction: column; width: max-content; max-width: calc(100% - 32px);
   white-space: normal; overflow-wrap: anywhere; text-align: center;
 }
+.terminal-actions { display: flex; gap: 8px; justify-content: center; }
 @media (max-width: 900px) {
   .rail { display: none; }
   .main {

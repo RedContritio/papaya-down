@@ -3,10 +3,13 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -927,4 +930,282 @@ func TestFinalizeReleasesDownloadSlotImmediately(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("t3 did not start after t2 finished")
 	}
+}
+
+func TestRemoveWithCleanupRunsOutsideLockAndPreservesOnError(t *testing.T) {
+	m := New(nil)
+	m.Add(&Task{ID: "t1", Title: "T1", Status: StatusDone})
+	m.Add(&Task{ID: "t2", Title: "T2", Status: StatusDone})
+	m.Add(&Task{ID: "t3", Title: "T3", Status: StatusDone})
+
+	inCleanup := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	var concurrent atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	errCh := make(chan error, 1)
+	removedCh := make(chan bool, 1)
+	go func() {
+		removed, err := m.RemoveWithCleanup("t1", func(removed Task, remaining []Task) error {
+			cur := concurrent.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer concurrent.Add(-1)
+			close(inCleanup)
+			<-releaseCleanup
+			return errors.New("disk busy")
+		})
+		removedCh <- removed
+		errCh <- err
+	}()
+
+	<-inCleanup
+	// Manager lock MUST NOT be held while cleanup is executing.
+	listDone := make(chan struct{})
+	go func() {
+		_ = m.List()
+		_, _ = m.Get("t2")
+		_ = m.StatsOf()
+		close(listDone)
+	}()
+	select {
+	case <-listDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Manager methods blocked while RemoveWithCleanup ran cleanup")
+	}
+
+	// Second concurrent RemoveWithCleanup must serialize via cleanupMu.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		removed, err := m.RemoveWithCleanup("t2", func(removed Task, remaining []Task) error {
+			cur := concurrent.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer concurrent.Add(-1)
+			return nil
+		})
+		if err != nil || !removed {
+			t.Errorf("second RemoveWithCleanup = (%v, %v), want (true, nil)", removed, err)
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(releaseCleanup)
+
+	removed := <-removedCh
+	err := <-errCh
+	wg.Wait()
+
+	if err == nil || removed {
+		t.Fatalf("failed RemoveWithCleanup = (%v, %v), want (false, err)", removed, err)
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("max concurrent cleanup = %d, want 1", maxConcurrent.Load())
+	}
+	// Task t1 must still exist and have removing cleared so a retry succeeds.
+	if _, ok := m.Get("t1"); !ok {
+		t.Fatal("task t1 was removed despite cleanup error")
+	}
+	if !m.Remove("t1") {
+		t.Fatal("task t1 remained stuck in removing=true after cleanup error")
+	}
+	if _, ok := m.Get("t2"); ok {
+		t.Fatal("task t2 should have been removed")
+	}
+}
+
+func TestPostDownloadRunnerCapAndUploadPhase(t *testing.T) {
+	m := New(func() int { return 1 })
+	defer m.Stop()
+
+	t1Finalize := make(chan struct{})
+	t1Finish := make(chan struct{})
+	t2Started := make(chan struct{})
+	t2Upload := make(chan struct{})
+	t2Finish := make(chan struct{})
+	t3Started := make(chan struct{})
+
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		switch tk.ID {
+		case "t1":
+			<-t1Finalize
+			m.Report(tk.ID, Progress{Phase: "finalize", Message: "封装中"})
+			<-t1Finish
+			return Result{File: "/tmp/t1.mp4"}
+		case "t2":
+			close(t2Started)
+			<-t2Upload
+			m.Report(tk.ID, Progress{Phase: "upload", Message: "上传中"})
+			<-t2Finish
+			return Result{File: "/tmp/t2.mp4"}
+		case "t3":
+			close(t3Started)
+			return Result{File: "/tmp/t3.mp4"}
+		default:
+			return Result{}
+		}
+	})
+
+	base := time.Now()
+	m.Add(&Task{ID: "t1", Created: base})
+	m.Add(&Task{ID: "t2", Created: base.Add(time.Second)})
+	m.Add(&Task{ID: "t3", Created: base.Add(2 * time.Second)})
+	m.Pump()
+
+	// t1 enters finalize -> postDownloadRunners=1 < cap(2) -> t2 starts.
+	close(t1Finalize)
+	select {
+	case <-t2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("t2 did not start after t1 entered finalize")
+	}
+
+	// t2 enters upload -> postDownloadRunners=2 == cap(2) -> t3 MUST pause until a post-download task completes!
+	close(t2Upload)
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-t3Started:
+		t.Fatal("t3 started despite postDownloadRunners reaching cap(2)")
+	default:
+	}
+
+	// Finishing t1 drops postDownloadRunners from 2 -> 1, immediately waking t3!
+	close(t1Finish)
+	select {
+	case <-t3Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("t3 did not start after t1 finished post-processing")
+	}
+	close(t2Finish)
+	m.wg.Wait()
+}
+
+func TestPrioritizeProtectsUploadPhase(t *testing.T) {
+	if !isPostDownloadPhase("upload") {
+		t.Fatal("expected upload to be a post-download phase")
+	}
+	m := New(func() int { return 1 })
+	defer m.Stop()
+
+	canceled := atomic.Bool{}
+	started := make(chan struct{})
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		if tk.ID == "uploader" {
+			close(started)
+			<-ctx.Done()
+			canceled.Store(true)
+			return Result{Err: ctx.Err()}
+		}
+		return Result{}
+	})
+	m.Add(&Task{ID: "uploader", Created: time.Unix(1, 0)})
+	m.Add(&Task{ID: "queued", Created: time.Unix(2, 0)})
+	m.Pump()
+	<-started
+
+	// Force Phase="upload" without releasing slot to verify Prioritize switch protects "upload".
+	m.Update("uploader", func(tk *Task) { tk.Phase = "upload" })
+	if err := m.Prioritize("queued"); err != nil {
+		t.Fatalf("Prioritize: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if canceled.Load() {
+		t.Fatal("Prioritize preempted a task in upload phase")
+	}
+}
+
+func TestReportDurableRevisionAndCrashSafeSave(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.json")
+	m := New(nil)
+	defer m.Stop()
+	if err := m.StartPersister(path); err != nil {
+		t.Fatal(err)
+	}
+	m.Add(&Task{ID: "d1", Status: StatusRunning, Phase: "download", Total: 100})
+	if err := m.SaveNow(); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.RLock()
+	baseRev := m.rev
+	m.mu.RUnlock()
+
+	// Volatile download tick (Done/Bytes/Speed/ETA change, Phase/Status/Out/Total unchanged) must NOT bump rev.
+	m.Report("d1", Progress{Phase: "download", Done: 10, Total: 100, Bytes: 4096, Speed: 1024, ETA: 50})
+	m.mu.RLock()
+	afterVolatile := m.rev
+	m.mu.RUnlock()
+	if afterVolatile != baseRev {
+		t.Fatalf("volatile progress tick bumped rev from %d to %d", baseRev, afterVolatile)
+	}
+
+	// Changing Total bumps rev immediately.
+	m.Report("d1", Progress{Phase: "download", Done: 11, Total: 101, Bytes: 5000})
+	m.mu.RLock()
+	afterTotal := m.rev
+	m.mu.RUnlock()
+	if afterTotal != baseRev+1 {
+		t.Fatalf("Total change rev = %d, want %d", afterTotal, baseRev+1)
+	}
+
+	// Simulating >=30s elapsed during download bumps rev.
+	m.mu.Lock()
+	m.lastProgressPersist = time.Now().Add(-31 * time.Second)
+	m.mu.Unlock()
+	m.Report("d1", Progress{Phase: "download", Done: 50, Total: 101, Bytes: 20000})
+	m.mu.RLock()
+	afterPeriodic := m.rev
+	m.mu.RUnlock()
+	if afterPeriodic != afterTotal+1 {
+		t.Fatalf("periodic 30s tick rev = %d, want %d", afterPeriodic, afterTotal+1)
+	}
+
+	// Changing Phase bumps rev immediately.
+	m.Report("d1", Progress{Phase: "finalize"})
+	m.mu.RLock()
+	afterPhase := m.rev
+	m.mu.RUnlock()
+	if afterPhase != afterPeriodic+1 {
+		t.Fatalf("Phase change rev = %d, want %d", afterPhase, afterPeriodic+1)
+	}
+
+	if err := m.SaveNow(); err != nil {
+		t.Fatalf("SaveNow: %v", err)
+	}
+	if tmps, err := filepath.Glob(filepath.Join(dir, ".*.tmp")); err != nil || len(tmps) != 0 {
+		t.Fatalf("leftover temp files after SaveNow: %v, %v", tmps, err)
+	}
+}
+
+func TestAddUniqueRejectsWhenStopping(t *testing.T) {
+	m := New(nil)
+	m.Stop()
+	added, existing, reason := m.AddUnique(&Task{ID: "late"}, nil)
+	if added != nil || existing.ID != "" || reason != "服务正在退出" {
+		t.Fatalf("AddUnique when stopping = (%v, %+v, %q), want (nil, empty, 服务正在退出)", added, existing, reason)
+	}
+	if _, ok := m.Get("late"); ok {
+		t.Fatal("task should not be inserted when stopping")
+	}
+}
+
+func TestCleanupProtectsPendingRemoval(t *testing.T) {
+	m := New(nil)
+	m.Add(&Task{ID: "a", Status: StatusDone})
+	m.Add(&Task{ID: "b", Status: StatusDone, removing: true})
+	m.RemoveWithCleanup("a", func(_ Task, remaining []Task) error {
+		if len(remaining) != 1 || remaining[0].ID != "b" {
+			t.Fatalf("missing owner: %v", remaining)
+		}
+		return nil
+	})
 }
