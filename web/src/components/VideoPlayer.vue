@@ -436,6 +436,14 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     art.video.defaultPlaybackRate = playbackRate
     art.video.playbackRate = playbackRate
     art.video.setAttribute('aria-label', displayTitle.value)
+    art.template.$player?.setAttribute('tabindex', '-1')
+    const focusPlayer = () => {
+      if (!isActive(current) || current.art !== art) return
+      art.isFocus = true
+      art.template.$player?.focus?.({ preventScroll: true })
+    }
+    focusPlayer()
+    requestAnimationFrame(focusPlayer)
     if (!isMobile) current.cleanupClick = bindDesktopClick(current, art, useWebFullscreen)
     current.cleanupTouch = bindTouchGestures(current, art)
     setupMediaSession(current)
@@ -525,6 +533,9 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     const onPlaying = () => {
       if (isActive(current)) {
         loading.value = false
+        if (!art.isFocus && !document.activeElement?.matches?.('input, textarea, select')) {
+          art.isFocus = true
+        }
         if (controlsVisible.value) scheduleHide(current)
       }
     }

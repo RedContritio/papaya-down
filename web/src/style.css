@@ -691,6 +691,7 @@ button { font: inherit; }
   --art-progress-height: 22px;
   --art-indicator-size: 14px;
   --art-indicator-scale: .85;
+  outline: none;
 }
 .player-art .art-video-player.art-mobile {
   --art-progress-height: 28px;
