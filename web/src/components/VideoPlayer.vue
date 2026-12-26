@@ -1,38 +1,44 @@
 <template>
-  <van-popup :show="show" position="right" class="player-popup"
-    :style="{ width: '100%', height: '100%' }" @update:show="!$event && close()">
-    <div class="player-page" @pointermove="onPlayerActivity">
-      <div v-if="show && !terminalStatus" ref="containerEl" class="player-art" />
-      <div v-if="!terminalStatus" class="player-topbar" :class="{ 'is-hidden': !topbarVisible }"
-        @pointerenter="setTopbarHover(true)" @pointerleave="setTopbarHover(false)">
-        <button class="player-close" type="button" :title="t('player.close')" :aria-label="t('player.close')" @click="close">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-            <path d="M15 18l-6-6 6-6" />
-          </svg>
-        </button>
-        <span class="player-title">{{ displayTitle }}</span>
-      </div>
-      <div v-if="terminalStatus" class="media-feedback terminal" role="status">
-        <strong>{{ terminalStatus }}</strong>
-        <span v-if="task.error">{{ translateServerMessage(task.error) }}</span>
-        <span v-if="task.message && task.message !== task.error">{{ translateServerMessage(task.message) }}</span>
-        <van-button size="small" @click="close">{{ t('player.close') }}</van-button>
-      </div>
-      <div v-else-if="failed" class="media-feedback" role="alert">
-        <span>{{ t('player.loadFailed') }}</span>
-        <van-button size="small" @click="retry">{{ t('player.retry') }}</van-button>
-      </div>
-      <div v-else-if="loading" class="media-feedback buffering" role="status">
-        <van-loading size="18" /> {{ t('player.loading') }}
+  <transition name="player-slide">
+    <div v-if="show" class="player-shell" :class="{ 'is-web-fullscreen': webFullscreen }"
+      role="dialog" aria-modal="false" :aria-label="displayTitle">
+      <div class="player-page" @pointermove="onPlayerActivity">
+        <div v-if="!terminalStatus" ref="containerEl" class="player-art" />
+        <div v-if="!terminalStatus" class="player-topbar" :class="{ 'is-hidden': !topbarVisible }"
+          @pointerenter="setTopbarHover(true)" @pointerleave="setTopbarHover(false)" @click="onTopbarClick">
+          <button class="player-close" type="button" :title="t('player.close')" :aria-label="t('player.close')" @click="close">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+          </button>
+          <span class="player-title">{{ displayTitle }}</span>
+        </div>
+        <div v-if="terminalStatus" class="media-feedback terminal" role="status">
+          <strong>{{ terminalStatus }}</strong>
+          <span v-if="task.error">{{ translateServerMessage(task.error) }}</span>
+          <span v-if="task.message && task.message !== task.error">{{ translateServerMessage(task.message) }}</span>
+          <div class="terminal-actions">
+            <van-button v-if="task?.status === 'error'" size="small" type="primary" @click="emit('retry', task)">{{ t('player.retry') }}</van-button>
+            <van-button size="small" @click="close">{{ t('player.close') }}</van-button>
+          </div>
+        </div>
+        <div v-else-if="failed" class="media-feedback" role="alert">
+          <span>{{ t('player.loadFailed') }}</span>
+          <van-button size="small" @click="retry">{{ t('player.retry') }}</van-button>
+        </div>
+        <div v-else-if="loading" class="media-feedback buffering" role="status">
+          <van-loading size="18" /> {{ t('player.loading') }}
+        </div>
       </div>
     </div>
-  </van-popup>
+  </transition>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { taskLiveUrl, taskStreamUrl } from '../api'
 import { t, useI18n, translateServerMessage } from '../i18n/index.js'
+import { mediaIdentityKey } from '../utils/format'
 import {
   PLAYBACK_RATES, clearResumeTime, fmtClock, loadPlayerRate, loadResumeTime,
   savePlayerRate, saveResumeTime,
@@ -41,6 +47,7 @@ import {
 const { locale } = useI18n()
 
 const AUTO_HIDE_MS = 1500
+const CLICK_DELAY_MS = 220
 const TAIL_MARGIN_SEC = 5
 const props = defineProps({
   show: Boolean,
@@ -51,28 +58,29 @@ const props = defineProps({
   mediaKey: String,
   qualities: { type: Array, default: () => [] },
 })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'retry'])
 const containerEl = ref(null)
 const loading = ref(false)
 const failed = ref(false)
 const controlsVisible = ref(true)
+const webFullscreen = ref(false)
 let session = null
 
 const isRawTS = task => /\.ts$/i.test(task?.out || '')
 const displayTitle = computed(() => props.title || props.task?.title || props.task?.slug || t('player.defaultTitle'))
-const effectiveMediaKey = computed(() => props.mediaKey || (props.task?.id ? `task:${props.task.id}` : props.src || ''))
+const effectiveMediaKey = computed(() => props.mediaKey || mediaIdentityKey(props.task) || props.src || '')
 const topbarVisible = computed(() => controlsVisible.value || loading.value || failed.value)
 
 const source = computed(() => {
   const { task, src } = props
   if (src) return src
-  if (task?.status === 'done') return isRawTS(task) ? taskLiveUrl(task.id) : taskStreamUrl(task.id)
+  if (task?.status === 'done') return isRawTS(task) ? `${taskLiveUrl(task.id)}?done=1` : taskStreamUrl(task.id)
+  if (task?.id && ['running', 'queued', 'paused'].includes(task.status)) return taskLiveUrl(task.id)
   return ''
 })
 
 const terminalLabelKeys = new Map([
   ['error', 'player.statusError'],
-  ['paused', 'player.statusPaused'],
   ['deleted', 'player.statusDeleted'],
 ])
 const terminalStatus = computed(() => {
@@ -118,6 +126,14 @@ function setTopbarHover(hover) {
   session.topbarHover = hover
   if (hover) clearHideTimer(session)
   else if (controlsVisible.value) scheduleHide(session)
+}
+
+function onTopbarClick(event) {
+  if (event.target?.closest?.('.player-close')) return
+  const art = session?.art
+  if (!art) return
+  art.isFocus = true
+  art.template.$player?.focus?.({ preventScroll: true })
 }
 
 function onPlayerActivity(event) {
@@ -170,12 +186,16 @@ function setupMediaSession(current) {
 function release() {
   const current = session
   session = null
+  webFullscreen.value = false
   if (!current) return
   persistProgress(current, true)
   clearHideTimer(current)
   if (current.tapTimer) clearTimeout(current.tapTimer)
+  if (current.clickTimer) clearTimeout(current.clickTimer)
+  current.cleanupClick?.()
   current.cleanupTouch?.()
   clearMediaSession()
+  if (current.ArtplayerRef) current.ArtplayerRef.TOUCH_MOVE_RATIO = 0.5
   current.hls?.destroy()
   current.art?.destroy()
 }
@@ -200,6 +220,39 @@ function seekBy(current, deltaSec, noticeLabel = '') {
   current.art.seek = next
   const label = noticeLabel || (deltaSec >= 0 ? t('player.seekForward', { sec: Math.round(deltaSec) }) : t('player.seekBackward', { sec: Math.round(-deltaSec) }))
   current.art.notice.show = label
+}
+
+function bindDesktopClick(current, art, useWebFullscreen) {
+  const video = art.video
+  if (!video) return () => {}
+  const onVideoClick = e => {
+    if (!isActive(current)) return
+    e.stopImmediatePropagation()
+    if (art.setting.show) {
+      art.setting.show = false
+      return
+    }
+    if (current.clickTimer) {
+      clearTimeout(current.clickTimer)
+      current.clickTimer = null
+      art.emit('dblclick', e)
+      if (!art.isLock) {
+        if (useWebFullscreen) art.fullscreenWeb = !art.fullscreenWeb
+        else art.fullscreen = !art.fullscreen
+      }
+      return
+    }
+    art.controls.show = true
+    scheduleHide(current)
+    current.clickTimer = setTimeout(() => {
+      current.clickTimer = null
+      if (!isActive(current) || art.isLock) return
+      art.emit('click', e)
+      art.toggle()
+    }, CLICK_DELAY_MS)
+  }
+  video.addEventListener('click', onVideoClick, true)
+  return () => video.removeEventListener('click', onVideoClick, true)
 }
 
 function bindTouchGestures(current, art) {
@@ -271,13 +324,18 @@ function bindTouchGestures(current, art) {
 
 async function attachHls(current, video, url) {
   if (!isActive(current)) return
+  const prevTime = Number.isFinite(video.currentTime) ? video.currentTime : 0
+  if (current.hasStarted && current.resumeAt === null && prevTime > 0) {
+    current.resumeAt = prevTime
+  }
   if (current.hls) {
+    current.switching = true
     current.hls.destroy()
     current.hls = null
   }
   current.src = url
   if (video.canPlayType('application/vnd.apple.mpegurl')) {
-    current.resumeAt ??= 0
+    if (!current.hasStarted) current.resumeAt ??= 0
     video.src = url
     return
   }
@@ -303,7 +361,16 @@ async function attachHls(current, video, url) {
         },
       })
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (current.hls === hls) play(current)
+        if (current.hls === hls) {
+          current.switching = false
+          play(current)
+        }
+      })
+      hls.on(Hls.Events.FRAG_LOADED, () => {
+        if (current.hls === hls) {
+          current.networkRecovered = false
+          current.mediaRecovered = false
+        }
       })
       hls.on(Hls.Events.ERROR, (_, data) => {
         if (current.hls === hls) handleHlsError(current, data, Hls)
@@ -329,10 +396,10 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     resumeAt: savedResume, resumedNotice: savedResume !== null && resumeAt === undefined,
     autoplay, playbackRate, taskId: props.task?.id,
     live: /\.m3u8(?:[?#]|$)/i.test(src) || /\/hls\/playlist(?:[?#]|$)/i.test(src),
-    ended: false, hasStarted: false, userPaused: !autoplay,
-    art: null, hls: null, networkRecovered: false, mediaRecovered: false,
+    ended: false, hasStarted: false, userPaused: !autoplay, switching: false,
+    art: null, ArtplayerRef: null, hls: null, networkRecovered: false, mediaRecovered: false,
     hideTimer: null, topbarHover: false, gestureActive: false, lastMoveAt: 0, lastSaveAt: 0,
-    brightness: 1, tapDelta: 0, tapDir: 0, tapTimer: null, cleanupTouch: null,
+    brightness: 1, tapDelta: 0, tapDir: 0, tapTimer: null, clickTimer: null, cleanupClick: null, cleanupTouch: null,
   }
   session = current
   loading.value = true
@@ -342,6 +409,7 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
   try {
     const { default: Artplayer } = await import('artplayer')
     if (!isCurrentSource(current) || containerEl.value !== container) return
+    current.ArtplayerRef = Artplayer
     Artplayer.TOUCH_MOVE_RATIO = 0.5
     Artplayer.SEEK_STEP = 5
     Artplayer.CONTROL_HIDE_TIME = AUTO_HIDE_MS
@@ -350,12 +418,13 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     Artplayer.MOBILE_CLICK_PLAY = false
     Artplayer.MOBILE_DBCLICK_PLAY = false
     const useWebFullscreen = !document.fullscreenEnabled
-    if (useWebFullscreen) Artplayer.DBCLICK_FULLSCREEN = false
+    Artplayer.DBCLICK_FULLSCREEN = !useWebFullscreen
     Artplayer.CONTEXTMENU = false
     Artplayer.LOG_VERSION = false
     Artplayer.RECONNECT_TIME_MAX = 0
 
     const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent)
+      || Boolean(window.matchMedia?.('(pointer: coarse)').matches)
     const option = {
       container,
       url: src,
@@ -396,9 +465,21 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     art.video.defaultPlaybackRate = playbackRate
     art.video.playbackRate = playbackRate
     art.video.setAttribute('aria-label', displayTitle.value)
+    art.template.$player?.setAttribute('tabindex', '-1')
+    const focusPlayer = () => {
+      if (!isActive(current) || current.art !== art) return
+      art.isFocus = true
+      art.template.$player?.focus?.({ preventScroll: true })
+    }
+    focusPlayer()
+    requestAnimationFrame(focusPlayer)
+    if (!isMobile) current.cleanupClick = bindDesktopClick(current, art, useWebFullscreen)
     current.cleanupTouch = bindTouchGestures(current, art)
     setupMediaSession(current)
 
+    art.on('fullscreenWeb', state => {
+      if (isActive(current)) webFullscreen.value = Boolean(state)
+    })
     art.on('control', state => {
       if (!isActive(current)) return
       controlsVisible.value = Boolean(state)
@@ -481,15 +562,21 @@ async function load(src, resumeAt = undefined, autoplay = true, requestedSource 
     const onPlaying = () => {
       if (isActive(current)) {
         loading.value = false
+        if (!art.isFocus && !document.activeElement?.matches?.('input, textarea, select')) {
+          art.isFocus = true
+        }
         if (controlsVisible.value) scheduleHide(current)
       }
     }
+    art.on('video:loadstart', () => {
+      if (isActive(current)) current.switching = false
+    })
     art.on('ready', onPlaying)
     art.on('video:canplay', onPlaying)
     art.on('video:playing', onPlaying)
     art.on('video:ended', () => onEnded(current))
     art.on('video:error', () => {
-      if (!current.hls) fail(current)
+      if (!current.hls && !current.switching) fail(current)
     })
   } catch {
     fail(current)
@@ -509,6 +596,7 @@ function switchSource(current, src, requestedSource = src, shouldPlay = !current
     return
   }
 
+  current.switching = true
   current.hls = null
   hls?.destroy()
 
@@ -557,10 +645,10 @@ function restorePlayback(current) {
   if (!isActive(current)) return
   const { video } = current.art
   const { resumeAt } = current
+  video.defaultPlaybackRate = current.playbackRate
+  video.playbackRate = current.playbackRate
   if (resumeAt !== null) {
     current.resumeAt = null
-    video.defaultPlaybackRate = current.playbackRate
-    video.playbackRate = current.playbackRate
     const target = Math.min(resumeAt, Number.isFinite(video.duration) ? Math.max(0, video.duration - 2) : resumeAt)
     video.currentTime = target
     if (current.resumedNotice && target >= 5) {
@@ -582,8 +670,8 @@ function onEnded(current) {
 
 function retry() {
   if (!session) return
-  const nextSource = source.value || session.requestedSource
-  switchSource(session, nextSource, nextSource, true)
+  const nextSource = session.src || source.value || session.requestedSource
+  switchSource(session, nextSource, session.requestedSource || nextSource, true)
 }
 
 function close() {
@@ -591,25 +679,36 @@ function close() {
   emit('close')
 }
 
-watch([() => props.show, containerEl, () => props.task?.id, source],
-  ([show, container, taskId, src]) => {
+watch([() => props.show, containerEl, () => props.task?.id, effectiveMediaKey, source],
+  ([show, container, taskId, mediaKey, src]) => {
     if (!show || !container || !src) {
       release()
       loading.value = false
       failed.value = false
       controlsVisible.value = true
-    } else if (!session || session.taskId !== taskId || session.container !== container || src !== session.requestedSource) {
+    } else if (!session || session.taskId !== taskId || session.mediaKey !== mediaKey || session.container !== container) {
       load(src)
+    } else if (src !== session.requestedSource) {
+      switchSource(session, src, src)
     }
   }, { flush: 'post' })
 
 function onKeydown(event) {
-  if (!props.show || event.defaultPrevented) return
-  if (event.target?.matches?.('input, textarea, select')) return
-  if (event.key === 'Escape' && !event.repeat && !document.fullscreenElement) {
+  if (!props.show) return
+  if (event.key === 'Escape') {
+    if (event.repeat) return
+    if (document.fullscreenElement) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    if (session?.art?.fullscreenWeb) {
+      session.art.fullscreenWeb = false
+      return
+    }
     close()
     return
   }
+  if (event.defaultPrevented) return
+  if (event.target?.matches?.('input, textarea, select')) return
   if (!session?.art) return
   if (event.shiftKey && event.key === 'ArrowLeft') {
     event.preventDefault()
@@ -628,8 +727,11 @@ function onKeydown(event) {
 
 watch(() => props.show, (show, _, onCleanup) => {
   if (!show) return
-  window.addEventListener('keydown', onKeydown)
-  onCleanup(() => window.removeEventListener('keydown', onKeydown))
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur()
+  }
+  window.addEventListener('keydown', onKeydown, true)
+  onCleanup(() => window.removeEventListener('keydown', onKeydown, true))
 }, { immediate: true })
 
 onBeforeUnmount(release)

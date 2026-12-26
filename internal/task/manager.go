@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +18,11 @@ import (
 	"time"
 
 	"github.com/redcontritio/papaya-down/internal/resolve"
+)
+
+const (
+	playHalfLifeMs = float64(7 * 24 * time.Hour / time.Millisecond)
+	playDebounceMs = int64(10 * time.Second / time.Millisecond)
 )
 
 // Status 是任务状态。
@@ -74,14 +80,17 @@ type Task struct {
 	Finished   *time.Time `json:"finished,omitempty"`
 	Priority   int64      `json:"priority,omitempty"`
 	AutoResume bool       `json:"auto_resume"`
+	PlayScore  float64    `json:"play_score,omitempty"`
+	LastPlayed int64      `json:"last_played_at,omitempty"`
 
 	// Media 是 resolve 结果的快照（JSON 原样保存），重启后续传/重试不再重新解析。
 	Media       json.RawMessage `json:"media,omitempty"`
 	Meta        map[string]any  `json:"-"`
-	finishedRun chan struct{}
-	removing    bool
-	yielding    bool
-	userPaused  bool
+	finishedRun  chan struct{}
+	removing     bool
+	yielding     bool
+	userPaused   bool
+	slotReleased bool
 }
 
 // Progress 是下载器上报的一次进度快照。
@@ -114,22 +123,25 @@ type Runner func(ctx context.Context, t *Task) Result
 
 // Manager 管理任务与 max_tasks 闸门。
 type Manager struct {
-	mu            sync.RWMutex
-	tasks         map[string]*Task
-	cancels       map[string]context.CancelFunc
-	runner        Runner
-	limit         func() int
-	activeRunners int
-	minFreeGB     atomic.Int64
+	mu                  sync.RWMutex
+	cleanupMu           sync.Mutex
+	tasks               map[string]*Task
+	cancels             map[string]context.CancelFunc
+	runner              Runner
+	limit               func() int
+	activeRunners       int
+	postDownloadRunners int
+	minFreeGB           atomic.Int64
 
-	saveMu      sync.Mutex
-	persistPath string
-	rev         uint64
-	savedRev    uint64
-	stopping    bool
-	wg          sync.WaitGroup
-	stopOnce    sync.Once
-	stopCh      chan struct{}
+	saveMu              sync.Mutex
+	persistPath         string
+	rev                 uint64
+	savedRev            uint64
+	lastProgressPersist time.Time
+	stopping            bool
+	wg                  sync.WaitGroup
+	stopOnce            sync.Once
+	stopCh              chan struct{}
 }
 
 // New 创建管理器；limit 动态返回同时运行上限。
@@ -138,10 +150,11 @@ func New(limit func() int) *Manager {
 		limit = func() int { return 2 }
 	}
 	return &Manager{
-		tasks:   map[string]*Task{},
-		cancels: map[string]context.CancelFunc{},
-		limit:   limit,
-		stopCh:  make(chan struct{}),
+		tasks:               map[string]*Task{},
+		cancels:             map[string]context.CancelFunc{},
+		limit:               limit,
+		lastProgressPersist: time.Now(),
+		stopCh:              make(chan struct{}),
 	}
 }
 
@@ -181,8 +194,13 @@ func (m *Manager) AddUnique(t *Task, check func(existing Task) (reason string, p
 	if t.Phase == "" {
 		t.Phase = "queued"
 	}
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.stopping {
+		return nil, Task{}, "服务正在退出"
+	}
 	if check != nil {
 		var dup Task
 		var dupReason string
@@ -229,6 +247,8 @@ func (m *Manager) Add(t *Task) *Task {
 	if t.Phase == "" {
 		t.Phase = "queued"
 	}
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
 	m.mu.Lock()
 	if current := m.tasks[t.ID]; !m.stopping && (current == nil || !current.removing) {
 		m.tasks[t.ID] = t
@@ -368,18 +388,41 @@ func (m *Manager) RemoveWithCleanup(id string, cleanup func(removed Task, remain
 	if finished != nil {
 		<-finished
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
+
+	m.mu.RLock()
+	cur := m.tasks[id]
+	if cur != t {
+		m.mu.RUnlock()
+		return false, nil
+	}
+	removedCopy := *cur
 	remaining := make([]Task, 0, len(m.tasks)-1)
-	for otherID, current := range m.tasks {
+	for otherID, other := range m.tasks {
 		if otherID != id {
-			remaining = append(remaining, *current)
+			remaining = append(remaining, *other)
 		}
 	}
-	err := cleanup(*t, remaining)
+	m.mu.RUnlock()
+
+	var err error
+	if cleanup != nil {
+		err = cleanup(removedCopy, remaining)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.tasks[id] != t {
+		return false, err
+	}
 	t.removing = false
+	if err != nil {
+		return false, err
+	}
 	m.removeLocked(id)
-	return true, err
+	return true, nil
 }
 
 func (m *Manager) ClearDone() int {
@@ -487,12 +530,12 @@ func (m *Manager) Prioritize(id string) error {
 	} else {
 		m.rev++
 	}
-	t.Message = "已置顶"
+	t.Message = "排队中"
 
 	maxLimit := max(1, m.limit())
 	var running []*Task
 	for _, cur := range m.tasks {
-		if cur.Status == StatusRunning && !cur.removing && !cur.yielding && m.cancels[cur.ID] != nil {
+		if cur.Status == StatusRunning && !cur.removing && !cur.yielding && !cur.slotReleased && m.cancels[cur.ID] != nil {
 			running = append(running, cur)
 		}
 	}
@@ -500,12 +543,11 @@ func (m *Manager) Prioritize(id string) error {
 		sort.Slice(running, func(i, j int) bool { return taskQueueBefore(running[i], running[j]) })
 		for i := len(running) - 1; i >= 0; i-- {
 			victim := running[i]
-			switch victim.Phase {
-			case "finalize", "remux", "transcode", "meta":
+			if isPostDownloadPhase(victim.Phase) {
 				continue
 			}
 			victim.yielding = true
-			victim.Message = "让位排队中…"
+			victim.Message = "排队中"
 			m.rev++
 			m.cancels[victim.ID]()
 			break
@@ -520,7 +562,7 @@ func (m *Manager) retryLocked(t *Task) {
 	t.Status = StatusQueued
 	t.Phase = "queued"
 	t.AutoResume = false
-	t.Message = "已重新排队"
+	t.Message = "排队中"
 	t.Error = ""
 	t.Speed = 0
 	t.ETA = 0
@@ -547,6 +589,99 @@ func (m *Manager) RetryFailed() int {
 	return count
 }
 
+// PauseAll 原子暂停全部运行中与排队中任务（锁内先将 queued 全部标记为 paused，避免运行中任务退出时触发队首启动）。
+func (m *Manager) PauseAll() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	now := time.Now()
+	for _, t := range m.tasks {
+		if t.removing {
+			continue
+		}
+		switch t.Status {
+		case StatusQueued:
+			ts := now
+			t.Status = StatusPaused
+			t.Phase = "paused"
+			t.AutoResume = false
+			t.Message = "已暂停"
+			t.Speed = 0
+			t.ETA = 0
+			t.Finished = &ts
+			m.rev++
+			count++
+		case StatusRunning:
+			if t.userPaused {
+				continue
+			}
+			t.userPaused = true
+			t.AutoResume = false
+			t.Message = "正在暂停…"
+			if cancel, ok := m.cancels[t.ID]; ok {
+				cancel()
+			}
+			m.rev++
+			count++
+		}
+	}
+	return count
+}
+
+// ResumeAll 将全部已暂停任务重新排队并触发调度（不触碰 error 失败任务）。
+func (m *Manager) ResumeAll() int {
+	m.mu.Lock()
+	count := 0
+	if !m.stopping {
+		for _, t := range m.tasks {
+			if t.removing || t.Status != StatusPaused {
+				continue
+			}
+			m.retryLocked(t)
+			count++
+		}
+	}
+	m.mu.Unlock()
+	if count > 0 {
+		m.Pump()
+	}
+	return count
+}
+
+// RecordPlay 按 7 天半衰期 Frecency 记录一次任务播放，用于已完成分组内自动排序。
+func (m *Manager) RecordPlay(id string) error {
+	return m.recordPlayAt(id, time.Now().UnixMilli())
+}
+
+func (m *Manager) recordPlayAt(id string, nowMs int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t, ok := m.tasks[id]
+	if !ok || t.removing {
+		return errors.New("任务不存在")
+	}
+	if t.LastPlayed > 0 && nowMs < t.LastPlayed {
+		nowMs = t.LastPlayed
+	}
+	if t.PlayScore > 0 && t.LastPlayed > 0 && nowMs-t.LastPlayed < playDebounceMs {
+		t.LastPlayed = nowMs
+		m.rev++
+		return nil
+	}
+	decayed := 0.0
+	if t.PlayScore > 0 && !math.IsNaN(t.PlayScore) && !math.IsInf(t.PlayScore, 0) {
+		if t.LastPlayed > 0 && nowMs > t.LastPlayed {
+			decayed = t.PlayScore * math.Exp2(-float64(nowMs-t.LastPlayed)/playHalfLifeMs)
+		} else {
+			decayed = t.PlayScore
+		}
+	}
+	t.PlayScore = decayed + 1.0
+	t.LastPlayed = nowMs
+	m.rev++
+	return nil
+}
+
 // ResumePaused 把因上次中断而暂停且保留 media 快照的任务重新排队并触发调度。
 func (m *Manager) ResumePaused() int {
 	m.mu.Lock()
@@ -562,7 +697,7 @@ func (m *Manager) ResumePaused() int {
 		t.Status = StatusQueued
 		t.Phase = "queued"
 		t.AutoResume = false
-		t.Message = "启动自动续传"
+		t.Message = "排队中"
 		t.Error = ""
 		t.Speed = 0
 		t.ETA = 0
@@ -589,9 +724,27 @@ func (m *Manager) Update(id string, fn func(*Task)) {
 	m.mu.Unlock()
 }
 
+func isPostDownloadPhase(phase string) bool {
+	switch phase {
+	case "finalize", "remux", "transcode", "meta", "upload":
+		return true
+	default:
+		return false
+	}
+}
+
 // Report 更新进度字段；Total==0 且非 incomplete 阶段（如 probe/finalize/remux）保留已有段数与字节数。
+// 当任务进入封装/转码/写元数据/上传等后处理阶段时，立即释放下载并发额度并触发 Pump。
+// 仅在关键持久状态变化（Phase/Status/Out/Total）或下载中距上次持久进度 >=30s 时递增落盘版本。
 func (m *Manager) Report(id string, p Progress) {
-	m.Update(id, func(t *Task) {
+	released := false
+	m.mu.Lock()
+	if t, ok := m.tasks[id]; ok {
+		prevPhase := t.Phase
+		prevStatus := t.Status
+		prevOut := t.Out
+		prevTotal := t.Total
+
 		if p.Phase != "" {
 			t.Phase = p.Phase
 		}
@@ -609,10 +762,35 @@ func (m *Manager) Report(id string, p Progress) {
 		if p.Out != "" {
 			t.Out = p.Out
 		}
-	})
+		if t.Status == StatusRunning && !t.slotReleased && isPostDownloadPhase(p.Phase) {
+			t.slotReleased = true
+			if m.activeRunners > 0 {
+				m.activeRunners--
+			}
+			m.postDownloadRunners++
+			released = true
+		}
+		durableChanged := t.Phase != prevPhase || t.Status != prevStatus || t.Out != prevOut || t.Total != prevTotal
+		if durableChanged {
+			m.rev++
+			if t.Phase == "download" {
+				m.lastProgressPersist = time.Now()
+			}
+		} else if t.Phase == "download" {
+			now := time.Now()
+			if m.lastProgressPersist.IsZero() || now.Sub(m.lastProgressPersist) >= 30*time.Second {
+				m.rev++
+				m.lastProgressPersist = now
+			}
+		}
+	}
+	m.mu.Unlock()
+	if released {
+		m.Pump()
+	}
 }
 
-// Pump 按 max_tasks 把排队任务放出去。
+// Pump 按 max_tasks 把排队任务放出去；后处理任务积压达到上限时暂停派发新下载。
 func (m *Manager) Pump() {
 	m.mu.Lock()
 	runner := m.runner
@@ -621,6 +799,11 @@ func (m *Manager) Pump() {
 		return
 	}
 	maxLimit := max(1, m.limit())
+	postCap := max(2, maxLimit)
+	if m.postDownloadRunners >= postCap {
+		m.mu.Unlock()
+		return
+	}
 	var queued []*Task
 	for _, t := range m.tasks {
 		if t.Status == StatusQueued && !t.removing {
@@ -647,6 +830,7 @@ func (m *Manager) Pump() {
 		t.Message = "开始下载"
 		t.yielding = false
 		t.userPaused = false
+		t.slotReleased = false
 		m.cancels[t.ID] = cancel
 		t.finishedRun = make(chan struct{})
 		m.rev++
@@ -686,7 +870,7 @@ func (m *Manager) execute(ctx context.Context, t *Task, runner Runner) {
 			cur.Status = StatusQueued
 			cur.Phase = "queued"
 			cur.AutoResume = false
-			cur.Message = "已让位排队"
+			cur.Message = "排队中"
 			cur.Error = ""
 			cur.Speed = 0
 			cur.ETA = 0
@@ -750,7 +934,14 @@ func (m *Manager) execute(ctx context.Context, t *Task, runner Runner) {
 	t.yielding = false
 	t.userPaused = false
 	t.finishedRun = nil
-	m.activeRunners--
+	if !t.slotReleased {
+		if m.activeRunners > 0 {
+			m.activeRunners--
+		}
+	} else if m.postDownloadRunners > 0 {
+		m.postDownloadRunners--
+	}
+	t.slotReleased = false
 	close(finished)
 	m.mu.Unlock()
 	m.Pump()
@@ -808,7 +999,7 @@ func (m *Manager) Stop() {
 		m.wg.Wait()
 		close(done)
 	}()
-	timeout := time.NewTimer(3 * time.Second)
+	timeout := time.NewTimer(10 * time.Second)
 	defer timeout.Stop()
 	select {
 	case <-done:
@@ -819,7 +1010,7 @@ func (m *Manager) Stop() {
 	_ = m.SaveNow()
 }
 
-// SaveNow 把任务快照原子写入 tasks.json。
+// SaveNow 把任务快照原子写入 tasks.json（经临时文件 fsync + rename 保障掉电安全）。
 func (m *Manager) SaveNow() error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
@@ -842,16 +1033,38 @@ func (m *Manager) SaveNow() error {
 	if err != nil {
 		return err
 	}
-	if dir := filepath.Dir(m.persistPath); dir != "" {
-		_ = os.MkdirAll(dir, 0o755)
+	dir := filepath.Dir(m.persistPath)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
-	tmp := m.persistPath + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "."+filepath.Base(m.persistPath)+"-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, m.persistPath); err != nil {
 		return err
 	}
+	cleanupTmp = false
 	m.mu.Lock()
 	if rev > m.savedRev {
 		m.savedRev = rev
@@ -866,7 +1079,7 @@ type corruptTasksError struct{ error }
 func (m *Manager) HasRunning() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.activeRunners > 0 {
+	if m.activeRunners > 0 || m.postDownloadRunners > 0 {
 		return true
 	}
 	for _, t := range m.tasks {
@@ -944,12 +1157,14 @@ func ParseTasksJSON(b []byte) ([]Task, bool, error) {
 
 // ReplaceAll 在无运行中任务时以备份快照整体替换任务列表并立即落盘。
 func (m *Manager) ReplaceAll(tasks []Task) error {
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
 	m.mu.Lock()
 	if m.stopping {
 		m.mu.Unlock()
 		return errors.New("任务管理器已停止")
 	}
-	if m.activeRunners > 0 {
+	if m.activeRunners > 0 || m.postDownloadRunners > 0 {
 		m.mu.Unlock()
 		return errors.New("有任务正在运行")
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/redcontritio/papaya-down/internal/apperr"
 	"github.com/redcontritio/papaya-down/internal/config"
+	"github.com/redcontritio/papaya-down/internal/download"
 	"github.com/redcontritio/papaya-down/internal/ffmpeg"
 	"github.com/redcontritio/papaya-down/internal/hls"
 	"github.com/redcontritio/papaya-down/internal/profile"
@@ -226,6 +227,12 @@ func (a *App) CreateTasks(ctx context.Context, req CreateTasksReq) (CreateTasksR
 		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 			failed = append(failed, map[string]string{"url": u, "code": string(apperr.CodeInvalidInput), "message": "需要 http(s) 链接"})
 			continue
+		}
+		if !req.Force && !hasEpisodes && req.MultiStream != "all" {
+			if dup, reason, found := a.findExistingTaskForBatchURL(u, req.Provider); found {
+				skipped = append(skipped, skippedResp(dup, u, "", dup.StreamKey, reason))
+				continue
+			}
 		}
 		media, ok := op.series[i]
 		if !ok {
@@ -526,6 +533,60 @@ func (a *App) duplicateChecker(media resolve.Media, force bool, ignoreParams []s
 	}
 }
 
+func (a *App) findExistingTaskForBatchURL(rawURL, provider string) (task.Task, string, bool) {
+	if a == nil || a.opts.Tasks == nil {
+		return task.Task{}, "", false
+	}
+	targetURL := favoriteURL(rawURL)
+	if targetURL == "" {
+		return task.Task{}, "", false
+	}
+	cat := a.catalog()
+	var site profile.Site
+	var haveSite bool
+	if provider != "" {
+		site, haveSite = cat.Site(provider)
+	}
+	if !haveSite {
+		site, haveSite = cat.SiteForURL(rawURL)
+	}
+	var sitePolicy profile.StreamPolicy
+	if haveSite {
+		sitePolicy = site.Resolve.Streams
+	}
+	if eff, err := profile.MergeStreamPolicy(a.configSnapshot().Resolve.Streams, sitePolicy); err == nil && eff.Select == profile.SelectAll {
+		return task.Task{}, "", false
+	}
+	var best task.Task
+	var bestReason string
+	bestRank := 99
+	for _, existing := range a.opts.Tasks.List() {
+		if favoriteURL(existing.URL) != targetURL {
+			continue
+		}
+		var reason string
+		var rank int
+		switch existing.Status {
+		case task.StatusRunning, task.StatusQueued:
+			reason, rank = "已在下载队列中", 0
+		case task.StatusDone:
+			reason, rank = "已下载", 1
+		default:
+			reason, rank = "任务已存在，可继续或重试", 2
+		}
+		if rank < bestRank {
+			best, bestReason, bestRank = existing, reason, rank
+			if rank == 0 {
+				break
+			}
+		}
+	}
+	if bestReason == "" {
+		return task.Task{}, "", false
+	}
+	return best, bestReason, true
+}
+
 func existingTaskStreamKey(existing task.Task, ignoreParams []string) string {
 	if len(existing.Media) > 0 {
 		var em resolve.Media
@@ -603,7 +664,7 @@ func (a *App) buildTask(media resolve.Media, req CreateTasksReq, qualityOverride
 
 	status := task.StatusQueued
 	phase := "queued"
-	message := "已排队"
+	message := "排队中"
 	if req.Paused {
 		status = task.StatusPaused
 		phase = "paused"
@@ -658,6 +719,17 @@ func (a *App) PrioritizeTask(id string) error {
 	return nil
 }
 
+// RecordTaskPlay 记录一次任务播放（更新 Frecency 分值并落盘）。
+func (a *App) RecordTaskPlay(id string) error {
+	if a.opts.Tasks == nil {
+		return apperr.New(apperr.CodeInternal, "任务管理器未初始化")
+	}
+	if err := a.opts.Tasks.RecordPlay(id); err != nil {
+		return apperr.Wrap(apperr.CodeNotFound, "任务不存在", err)
+	}
+	return nil
+}
+
 const CodeForbidden apperr.Code = "forbidden"
 
 func (a *App) DeleteTask(id string, deleteFiles bool) error {
@@ -667,10 +739,13 @@ func (a *App) DeleteTask(id string, deleteFiles bool) error {
 	if a.opts.Tasks == nil {
 		return apperr.New(apperr.CodeInternal, "任务管理器未初始化")
 	}
+	a.evictLiveSession(id)
 	var removed bool
 	if deleteFiles {
+		a.sealTaskParts(id)
 		var err error
-		removed, err = a.opts.Tasks.RemoveWithCleanup(id, deleteTaskFiles)
+		removed, err = a.opts.Tasks.RemoveWithCleanup(id, a.deleteTaskFiles)
+		a.unsealTaskParts(id, removed)
 		if err != nil {
 			return apperr.Wrap(apperr.CodeIO, "清理任务文件失败", err)
 		}
@@ -688,6 +763,20 @@ func (a *App) RetryFailedTasks() int {
 		return 0
 	}
 	return a.opts.Tasks.RetryFailed()
+}
+
+func (a *App) PauseAllTasks() int {
+	if a.opts.Tasks == nil {
+		return 0
+	}
+	return a.opts.Tasks.PauseAll()
+}
+
+func (a *App) ResumeAllTasks() int {
+	if a.opts.Tasks == nil {
+		return 0
+	}
+	return a.opts.Tasks.ResumeAll()
 }
 
 func (a *App) ClearDoneTasks() int {
@@ -747,6 +836,13 @@ func insideTaskDir(dir, path string) (string, bool) {
 }
 
 var partsKeyUnsafe = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]+`)
+
+func (a *App) deleteTaskFiles(t task.Task, remaining []task.Task) error {
+	if strings.TrimSpace(t.OutDir) == "" {
+		t.OutDir = a.OutDirAbs()
+	}
+	return deleteTaskFiles(t, remaining)
+}
 
 func deleteTaskFiles(t task.Task, remaining []task.Task) error {
 	if t.OutDir == "" {
@@ -837,9 +933,13 @@ func deleteTaskFiles(t task.Task, remaining []task.Task) error {
 		cleanupErr = errors.Join(cleanupErr, err)
 		for _, rel := range dirs {
 			if !containsProtectedPath(rel, protected) && withoutSymlinks(root, rel) {
+				download.SealPartsDir(filepath.Join(t.OutDir, rel))
 				cleanupErr = errors.Join(cleanupErr, root.RemoveAll(rel))
-				parent := filepath.Dir(rel)
-				removeEmptyTaskDir(root, t.OutDir, filepath.Join(t.OutDir, parent), protected)
+				for dir := filepath.Dir(rel); dir != "." && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+					if !removeEmptyTaskDir(root, t.OutDir, filepath.Join(t.OutDir, dir), protected) {
+						break
+					}
+				}
 			}
 		}
 	}
@@ -877,14 +977,15 @@ func containsProtectedPath(dir string, protected map[string]bool) bool {
 	return false
 }
 
-func removeEmptyTaskDir(root *os.Root, outDir, path string, protected map[string]bool) {
+func removeEmptyTaskDir(root *os.Root, outDir, path string, protected map[string]bool) bool {
 	rel, ok := insideTaskDir(outDir, path)
 	if !ok || containsProtectedPath(rel, protected) || !withoutSymlinks(root, rel) {
-		return
+		return false
 	}
 	if info, err := root.Lstat(rel); err == nil && info.IsDir() {
-		_ = root.Remove(rel)
+		return root.Remove(rel) == nil
 	}
+	return false
 }
 
 var quickAddURL = regexp.MustCompile(`(?i)https?://[^\s<>"“”‘’，。；！？、【】]+`)
@@ -930,20 +1031,30 @@ func (a *App) QuickAdd(ctx context.Context, req QuickAddReq) (QuickAddResp, erro
 	return result, nil
 }
 
-// TaskStreamPath 返回任务当前可播放文件的路径。
-func (a *App) TaskStreamPath(id string) (string, task.Status, error) {
+// TaskStreamInfo 返回任务所属下载目录、当前可播放文件路径与状态。
+func (a *App) TaskStreamInfo(id string) (outDir, path string, status task.Status, err error) {
 	if a.opts.Tasks == nil {
-		return "", "", apperr.New(apperr.CodeInternal, "任务管理器未初始化")
+		return "", "", "", apperr.New(apperr.CodeInternal, "任务管理器未初始化")
 	}
 	t, ok := a.opts.Tasks.Get(id)
 	if !ok {
-		return "", "", apperr.New(apperr.CodeNotFound, "任务不存在")
+		return "", "", "", apperr.New(apperr.CodeNotFound, "任务不存在")
 	}
 	if t.Out == "" {
-		return "", "", apperr.New(apperr.CodeNotFound, "任务还没有可播放文件")
+		return "", "", t.Status, apperr.New(apperr.CodeNotFound, "任务还没有可播放文件")
 	}
 	if _, err := os.Stat(t.Out); err != nil {
-		return "", "", apperr.New(apperr.CodeNotFound, "文件不存在")
+		return "", "", t.Status, apperr.New(apperr.CodeNotFound, "文件不存在")
 	}
-	return t.Out, t.Status, nil
+	outDir = strings.TrimSpace(t.OutDir)
+	if outDir == "" {
+		outDir = a.OutDirAbs()
+	}
+	return outDir, t.Out, t.Status, nil
+}
+
+// TaskStreamPath 返回任务当前可播放文件的路径。
+func (a *App) TaskStreamPath(id string) (string, task.Status, error) {
+	_, path, status, err := a.TaskStreamInfo(id)
+	return path, status, err
 }

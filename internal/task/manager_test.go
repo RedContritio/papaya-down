@@ -3,10 +3,13 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -560,6 +563,131 @@ func TestManagerPrioritize(t *testing.T) {
 	}
 }
 
+func TestManagerPauseAllAndResumeAll(t *testing.T) {
+	m := New(func() int { return 1 })
+	started := make(chan string, 8)
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		started <- tk.ID
+		<-ctx.Done()
+		return Result{Err: ctx.Err()}
+	})
+	defer m.Stop()
+
+	base := time.Now().Add(-time.Minute)
+	m.Add(&Task{ID: "r1", Created: base, Status: StatusQueued, Phase: "queued"})
+	m.Add(&Task{ID: "q1", Created: base.Add(time.Second), Status: StatusQueued, Phase: "queued"})
+	m.Add(&Task{ID: "q2", Created: base.Add(2 * time.Second), Status: StatusQueued, Phase: "queued"})
+	m.Add(&Task{ID: "err1", Created: base.Add(3 * time.Second), Status: StatusError, Phase: "error"})
+	m.Add(&Task{ID: "done1", Created: base.Add(4 * time.Second), Status: StatusDone, Phase: "done"})
+	m.Pump()
+
+	if id := awaitRunnerEvent(t, started); id != "r1" {
+		t.Fatalf("first started = %q, want r1", id)
+	}
+
+	// PauseAll pauses r1 + q1 + q2 atomically without letting q1/q2 start.
+	if n := m.PauseAll(); n != 3 {
+		t.Fatalf("PauseAll() = %d, want 3", n)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if tk, ok := m.Get("r1"); ok && tk.Status == StatusPaused {
+			break
+		}
+		if time.Now().After(deadline) {
+			requireTask(t, m, "r1", StatusPaused)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	requireTask(t, m, "q1", StatusPaused)
+	requireTask(t, m, "q2", StatusPaused)
+	requireTask(t, m, "err1", StatusError)
+	requireTask(t, m, "done1", StatusDone)
+	for _, id := range []string{"r1", "q1", "q2"} {
+		if tk, _ := m.Get(id); tk.AutoResume {
+			t.Fatalf("paused task %s should have AutoResume=false", id)
+		}
+	}
+	select {
+	case unexpected := <-started:
+		t.Fatalf("queued task %q unexpectedly started during PauseAll", unexpected)
+	default:
+	}
+
+	// PauseAll again when nothing is active is a no-op.
+	if n := m.PauseAll(); n != 0 {
+		t.Fatalf("second PauseAll() = %d, want 0", n)
+	}
+
+	// ResumeAll resumes only paused tasks (r1, q1, q2), leaving err1 and done1 untouched.
+	if n := m.ResumeAll(); n != 3 {
+		t.Fatalf("ResumeAll() = %d, want 3", n)
+	}
+	if id := awaitRunnerEvent(t, started); id != "r1" {
+		t.Fatalf("resumed first started = %q, want r1", id)
+	}
+	requireTask(t, m, "q1", StatusQueued)
+	requireTask(t, m, "q2", StatusQueued)
+	requireTask(t, m, "err1", StatusError)
+	requireTask(t, m, "done1", StatusDone)
+}
+
+func TestManagerRecordPlayFrecencyAndPersist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.json")
+	m := New(nil)
+	if err := m.StartPersister(path); err != nil {
+		t.Fatalf("StartPersister: %v", err)
+	}
+	defer m.Stop()
+
+	m.Add(&Task{ID: "t1", Status: StatusDone, Phase: "done"})
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).UnixMilli()
+	dayMs := int64(24 * time.Hour / time.Millisecond)
+
+	if err := m.recordPlayAt("t1", t0); err != nil {
+		t.Fatalf("recordPlayAt 1: %v", err)
+	}
+	tk, _ := m.Get("t1")
+	if tk.PlayScore != 1.0 || tk.LastPlayed != t0 {
+		t.Fatalf("after 1st play = (%v, %d), want (1.0, %d)", tk.PlayScore, tk.LastPlayed, t0)
+	}
+
+	// Within 10s debounce window does not double-count score.
+	if err := m.recordPlayAt("t1", t0+3000); err != nil {
+		t.Fatalf("recordPlayAt debounce: %v", err)
+	}
+	tk, _ = m.Get("t1")
+	if tk.PlayScore != 1.0 {
+		t.Fatalf("debounced PlayScore = %v, want 1.0", tk.PlayScore)
+	}
+
+	// After 7 days (1 half-life), score decays to 0.5 then +1.0 = 1.5.
+	t7 := t0 + 3000 + 7*dayMs
+	if err := m.recordPlayAt("t1", t7); err != nil {
+		t.Fatalf("recordPlayAt +7d: %v", err)
+	}
+	tk, _ = m.Get("t1")
+	if tk.PlayScore < 1.49 || tk.PlayScore > 1.51 || tk.LastPlayed != t7 {
+		t.Fatalf("after +7d play = (%v, %d), want (~1.5, %d)", tk.PlayScore, tk.LastPlayed, t7)
+	}
+
+	if err := m.SaveNow(); err != nil {
+		t.Fatalf("SaveNow: %v", err)
+	}
+	reloaded := New(nil)
+	if err := reloaded.StartPersister(path); err != nil {
+		t.Fatalf("reload StartPersister: %v", err)
+	}
+	defer reloaded.Stop()
+	got, ok := reloaded.Get("t1")
+	if !ok || got.PlayScore != tk.PlayScore || got.LastPlayed != tk.LastPlayed {
+		t.Fatalf("reloaded task = %+v (ok=%v), want PlayScore=%v LastPlayed=%d", got, ok, tk.PlayScore, tk.LastPlayed)
+	}
+	if err := m.RecordPlay("missing"); err == nil {
+		t.Fatalf("expected error for missing task")
+	}
+}
+
 func TestManagerLoadLegacyCanceledMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tasks.json")
 	raw := `{"version":1,"tasks":[
@@ -724,4 +852,360 @@ func TestManualPausePersistsAcrossRestart(t *testing.T) {
 	}
 	requireTask(t, reloaded, "run-pause", StatusPaused)
 	requireTask(t, reloaded, "q-pause", StatusPaused)
+}
+
+func TestFinalizeReleasesDownloadSlotImmediately(t *testing.T) {
+	m := New(func() int { return 1 })
+	defer m.Stop()
+
+	task1Downloading := make(chan struct{})
+	enterFinalize := make(chan struct{})
+	finishTask1 := make(chan struct{})
+	task2Started := make(chan struct{})
+	task3Started := make(chan struct{})
+	finishTask2 := make(chan struct{})
+
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		switch tk.ID {
+		case "t1":
+			close(task1Downloading)
+			<-enterFinalize
+			m.Report(tk.ID, Progress{Phase: "finalize", Message: "封装中"})
+			<-finishTask1
+			return Result{File: "/tmp/t1.mp4"}
+		case "t2":
+			close(task2Started)
+			<-finishTask2
+			return Result{File: "/tmp/t2.mp4"}
+		case "t3":
+			close(task3Started)
+			return Result{File: "/tmp/t3.mp4"}
+		default:
+			return Result{File: "/tmp/" + tk.ID + ".mp4"}
+		}
+	})
+
+	m.Add(&Task{ID: "t1", Title: "T1"})
+	m.Add(&Task{ID: "t2", Title: "T2"})
+	m.Add(&Task{ID: "t3", Title: "T3"})
+	m.Pump()
+
+	<-task1Downloading
+	// While t1 is still downloading, t2 must remain queued.
+	select {
+	case <-task2Started:
+		t.Fatalf("t2 started while t1 was still downloading")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Once t1 enters finalize, its download slot is released immediately and t2 starts.
+	close(enterFinalize)
+	select {
+	case <-task2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("t2 did not start after t1 entered finalize")
+	}
+
+	// Finishing t1 must NOT double-decrement activeRunners (t3 must still wait for t2).
+	close(finishTask1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := m.Get("t1"); ok && got.Status == StatusDone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	requireTask(t, m, "t1", StatusDone)
+
+	select {
+	case <-task3Started:
+		t.Fatalf("t3 started while t2 still held the only download slot (double decrement bug)")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Now finishing t2 releases the slot and starts t3.
+	close(finishTask2)
+	select {
+	case <-task3Started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("t3 did not start after t2 finished")
+	}
+}
+
+func TestRemoveWithCleanupRunsOutsideLockAndPreservesOnError(t *testing.T) {
+	m := New(nil)
+	m.Add(&Task{ID: "t1", Title: "T1", Status: StatusDone})
+	m.Add(&Task{ID: "t2", Title: "T2", Status: StatusDone})
+	m.Add(&Task{ID: "t3", Title: "T3", Status: StatusDone})
+
+	inCleanup := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	var concurrent atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	errCh := make(chan error, 1)
+	removedCh := make(chan bool, 1)
+	go func() {
+		removed, err := m.RemoveWithCleanup("t1", func(removed Task, remaining []Task) error {
+			cur := concurrent.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer concurrent.Add(-1)
+			close(inCleanup)
+			<-releaseCleanup
+			return errors.New("disk busy")
+		})
+		removedCh <- removed
+		errCh <- err
+	}()
+
+	<-inCleanup
+	// Manager lock MUST NOT be held while cleanup is executing.
+	listDone := make(chan struct{})
+	go func() {
+		_ = m.List()
+		_, _ = m.Get("t2")
+		_ = m.StatsOf()
+		close(listDone)
+	}()
+	select {
+	case <-listDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Manager methods blocked while RemoveWithCleanup ran cleanup")
+	}
+
+	// Second concurrent RemoveWithCleanup must serialize via cleanupMu.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		removed, err := m.RemoveWithCleanup("t2", func(removed Task, remaining []Task) error {
+			cur := concurrent.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer concurrent.Add(-1)
+			return nil
+		})
+		if err != nil || !removed {
+			t.Errorf("second RemoveWithCleanup = (%v, %v), want (true, nil)", removed, err)
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(releaseCleanup)
+
+	removed := <-removedCh
+	err := <-errCh
+	wg.Wait()
+
+	if err == nil || removed {
+		t.Fatalf("failed RemoveWithCleanup = (%v, %v), want (false, err)", removed, err)
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("max concurrent cleanup = %d, want 1", maxConcurrent.Load())
+	}
+	// Task t1 must still exist and have removing cleared so a retry succeeds.
+	if _, ok := m.Get("t1"); !ok {
+		t.Fatal("task t1 was removed despite cleanup error")
+	}
+	if !m.Remove("t1") {
+		t.Fatal("task t1 remained stuck in removing=true after cleanup error")
+	}
+	if _, ok := m.Get("t2"); ok {
+		t.Fatal("task t2 should have been removed")
+	}
+}
+
+func TestPostDownloadRunnerCapAndUploadPhase(t *testing.T) {
+	m := New(func() int { return 1 })
+	defer m.Stop()
+
+	t1Finalize := make(chan struct{})
+	t1Finish := make(chan struct{})
+	t2Started := make(chan struct{})
+	t2Upload := make(chan struct{})
+	t2Finish := make(chan struct{})
+	t3Started := make(chan struct{})
+
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		switch tk.ID {
+		case "t1":
+			<-t1Finalize
+			m.Report(tk.ID, Progress{Phase: "finalize", Message: "封装中"})
+			<-t1Finish
+			return Result{File: "/tmp/t1.mp4"}
+		case "t2":
+			close(t2Started)
+			<-t2Upload
+			m.Report(tk.ID, Progress{Phase: "upload", Message: "上传中"})
+			<-t2Finish
+			return Result{File: "/tmp/t2.mp4"}
+		case "t3":
+			close(t3Started)
+			return Result{File: "/tmp/t3.mp4"}
+		default:
+			return Result{}
+		}
+	})
+
+	base := time.Now()
+	m.Add(&Task{ID: "t1", Created: base})
+	m.Add(&Task{ID: "t2", Created: base.Add(time.Second)})
+	m.Add(&Task{ID: "t3", Created: base.Add(2 * time.Second)})
+	m.Pump()
+
+	// t1 enters finalize -> postDownloadRunners=1 < cap(2) -> t2 starts.
+	close(t1Finalize)
+	select {
+	case <-t2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("t2 did not start after t1 entered finalize")
+	}
+
+	// t2 enters upload -> postDownloadRunners=2 == cap(2) -> t3 MUST pause until a post-download task completes!
+	close(t2Upload)
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-t3Started:
+		t.Fatal("t3 started despite postDownloadRunners reaching cap(2)")
+	default:
+	}
+
+	// Finishing t1 drops postDownloadRunners from 2 -> 1, immediately waking t3!
+	close(t1Finish)
+	select {
+	case <-t3Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("t3 did not start after t1 finished post-processing")
+	}
+	close(t2Finish)
+	m.wg.Wait()
+}
+
+func TestPrioritizeProtectsUploadPhase(t *testing.T) {
+	if !isPostDownloadPhase("upload") {
+		t.Fatal("expected upload to be a post-download phase")
+	}
+	m := New(func() int { return 1 })
+	defer m.Stop()
+
+	canceled := atomic.Bool{}
+	started := make(chan struct{})
+	m.SetRunner(func(ctx context.Context, tk *Task) Result {
+		if tk.ID == "uploader" {
+			close(started)
+			<-ctx.Done()
+			canceled.Store(true)
+			return Result{Err: ctx.Err()}
+		}
+		return Result{}
+	})
+	m.Add(&Task{ID: "uploader", Created: time.Unix(1, 0)})
+	m.Add(&Task{ID: "queued", Created: time.Unix(2, 0)})
+	m.Pump()
+	<-started
+
+	// Force Phase="upload" without releasing slot to verify Prioritize switch protects "upload".
+	m.Update("uploader", func(tk *Task) { tk.Phase = "upload" })
+	if err := m.Prioritize("queued"); err != nil {
+		t.Fatalf("Prioritize: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if canceled.Load() {
+		t.Fatal("Prioritize preempted a task in upload phase")
+	}
+}
+
+func TestReportDurableRevisionAndCrashSafeSave(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.json")
+	m := New(nil)
+	defer m.Stop()
+	if err := m.StartPersister(path); err != nil {
+		t.Fatal(err)
+	}
+	m.Add(&Task{ID: "d1", Status: StatusRunning, Phase: "download", Total: 100})
+	if err := m.SaveNow(); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.RLock()
+	baseRev := m.rev
+	m.mu.RUnlock()
+
+	// Volatile download tick (Done/Bytes/Speed/ETA change, Phase/Status/Out/Total unchanged) must NOT bump rev.
+	m.Report("d1", Progress{Phase: "download", Done: 10, Total: 100, Bytes: 4096, Speed: 1024, ETA: 50})
+	m.mu.RLock()
+	afterVolatile := m.rev
+	m.mu.RUnlock()
+	if afterVolatile != baseRev {
+		t.Fatalf("volatile progress tick bumped rev from %d to %d", baseRev, afterVolatile)
+	}
+
+	// Changing Total bumps rev immediately.
+	m.Report("d1", Progress{Phase: "download", Done: 11, Total: 101, Bytes: 5000})
+	m.mu.RLock()
+	afterTotal := m.rev
+	m.mu.RUnlock()
+	if afterTotal != baseRev+1 {
+		t.Fatalf("Total change rev = %d, want %d", afterTotal, baseRev+1)
+	}
+
+	// Simulating >=30s elapsed during download bumps rev.
+	m.mu.Lock()
+	m.lastProgressPersist = time.Now().Add(-31 * time.Second)
+	m.mu.Unlock()
+	m.Report("d1", Progress{Phase: "download", Done: 50, Total: 101, Bytes: 20000})
+	m.mu.RLock()
+	afterPeriodic := m.rev
+	m.mu.RUnlock()
+	if afterPeriodic != afterTotal+1 {
+		t.Fatalf("periodic 30s tick rev = %d, want %d", afterPeriodic, afterTotal+1)
+	}
+
+	// Changing Phase bumps rev immediately.
+	m.Report("d1", Progress{Phase: "finalize"})
+	m.mu.RLock()
+	afterPhase := m.rev
+	m.mu.RUnlock()
+	if afterPhase != afterPeriodic+1 {
+		t.Fatalf("Phase change rev = %d, want %d", afterPhase, afterPeriodic+1)
+	}
+
+	if err := m.SaveNow(); err != nil {
+		t.Fatalf("SaveNow: %v", err)
+	}
+	if tmps, err := filepath.Glob(filepath.Join(dir, ".*.tmp")); err != nil || len(tmps) != 0 {
+		t.Fatalf("leftover temp files after SaveNow: %v, %v", tmps, err)
+	}
+}
+
+func TestAddUniqueRejectsWhenStopping(t *testing.T) {
+	m := New(nil)
+	m.Stop()
+	added, existing, reason := m.AddUnique(&Task{ID: "late"}, nil)
+	if added != nil || existing.ID != "" || reason != "服务正在退出" {
+		t.Fatalf("AddUnique when stopping = (%v, %+v, %q), want (nil, empty, 服务正在退出)", added, existing, reason)
+	}
+	if _, ok := m.Get("late"); ok {
+		t.Fatal("task should not be inserted when stopping")
+	}
+}
+
+func TestCleanupProtectsPendingRemoval(t *testing.T) {
+	m := New(nil)
+	m.Add(&Task{ID: "a", Status: StatusDone})
+	m.Add(&Task{ID: "b", Status: StatusDone, removing: true})
+	m.RemoveWithCleanup("a", func(_ Task, remaining []Task) error {
+		if len(remaining) != 1 || remaining[0].ID != "b" {
+			t.Fatalf("missing owner: %v", remaining)
+		}
+		return nil
+	})
 }

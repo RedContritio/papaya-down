@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -380,5 +383,163 @@ func TestCreateTasksBatchRateLimitCircuitBreaker(t *testing.T) {
 	defer mu.Unlock()
 	if len(hitsByPath) != 2 || hitsByPath["/p/1"] == 0 || hitsByPath["/p/2"] == 0 || hitsByPath["/p/3"] != 0 || hitsByPath["/p/4"] != 0 {
 		t.Fatalf("server hitsByPath = %v, want only /p/1 and /p/2 hit (0 hits for /p/3 and /p/4)", hitsByPath)
+	}
+}
+
+func TestCreateTasksBatchSkipsExistingWithoutResolve(t *testing.T) {
+	t.Setenv("PAPAYA_DOWN_ALLOW_PRIVATE_URLS", "1")
+	oldGap := batchHostMinGap
+	batchHostMinGap = 0
+	t.Cleanup(func() { batchHostMinGap = oldGap })
+
+	var existingHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/existing/index.m3u8" {
+			existingHits.Add(1)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:1,\nseg.ts\n"))
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Download.OutDir = filepath.Join(dir, "out")
+	mgr := task.New(func() int { return 2 })
+	defer mgr.Stop()
+
+	existingURL := ts.URL + "/existing/index.m3u8"
+	mgr.Add(&task.Task{
+		ID:     "t-existing",
+		URL:    existingURL,
+		Title:  "Existing",
+		Status: task.StatusQueued,
+	})
+
+	a := New(Options{Config: cfg, Tasks: mgr, StateDir: dir})
+	newURL := ts.URL + "/fresh/index.m3u8"
+	resp, err := a.CreateTasks(context.Background(), CreateTasksReq{
+		URLs:   []string{existingURL, newURL},
+		Paused: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTasks error: %v", err)
+	}
+	if len(resp.Created) != 1 || len(resp.Skipped) != 1 || len(resp.Failed) != 0 {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if existingHits.Load() != 0 {
+		t.Fatalf("existing URL should be skipped before resolve, got %d upstream hits", existingHits.Load())
+	}
+}
+
+func TestFindExistingDiskVideoMultiStreamSelectAll(t *testing.T) {
+	outDir := t.TempDir()
+	baseMedia := resolve.Media{
+		Title:      "Multi Page",
+		Slug:       "multi-page",
+		URL:        "https://site.example/watch/multi-page",
+		Provider:   "demo",
+		StreamMode: profile.SelectAll,
+	}
+	s1 := resolve.Stream{ID: "s1", Key: "key-stream-1", URL: "https://cdn.example/s1.m3u8"}
+	s2 := resolve.Stream{ID: "s2", Key: "key-stream-2", URL: "https://cdn.example/s2.m3u8"}
+
+	m1 := baseMedia
+	m1.Selected = &s1
+	m1.Streams = []resolve.Stream{s1}
+
+	m2 := baseMedia
+	m2.Selected = &s2
+	m2.Streams = []resolve.Stream{s2}
+
+	folder, stem := download.OutputLocation(outDir, "dir", "auto", m1)
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vidPath := filepath.Join(folder, stem+".mp4")
+	if err := os.WriteFile(vidPath, []byte("stream1-video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	metaRaw, err := json.Marshal(sidecarMetaFile{
+		URL:       baseMedia.URL,
+		Slug:      baseMedia.Slug,
+		StreamKey: s1.Key,
+		Video:     filepath.Base(vidPath),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "metadata.json"), metaRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream 1 matches its own metadata.json -> skipped.
+	if got := findExistingDiskVideo(outDir, "dir", "auto", m1); got != vidPath {
+		t.Fatalf("findExistingDiskVideo(stream1) = %q, want %q", got, vidPath)
+	}
+	// Stream 2 must NOT be falsely skipped via bare folder/stem.* or Stream 1's metadata.json!
+	if got := findExistingDiskVideo(outDir, "dir", "auto", m2); got != "" {
+		t.Fatalf("findExistingDiskVideo(stream2) = %q, want empty", got)
+	}
+}
+
+func TestFindExistingTaskForBatchURLGlobalSelectAllWithoutSite(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	selectAll := profile.SelectAll
+	cfg.Resolve.Streams.Select = &selectAll
+
+	mgr := task.New(func() int { return 2 })
+	defer mgr.Stop()
+	pageURL := "https://unknown-site.example/watch/abc"
+	mgr.Add(&task.Task{ID: "t1", URL: pageURL, Status: task.StatusDone})
+
+	a := New(Options{Config: cfg, Tasks: mgr, StateDir: dir})
+	if _, _, found := a.findExistingTaskForBatchURL(pageURL, ""); found {
+		t.Fatal("expected findExistingTaskForBatchURL=false when global Resolve.Streams.Select=all even without site profile")
+	}
+}
+
+func TestDeleteTaskLegacyEmptyOutDirAndPrunesEmptyUnfinalizedParent(t *testing.T) {
+	outDir := t.TempDir()
+	cfg := config.Default()
+	cfg.Download.OutDir = outDir
+	cfg.Download.AllowDeleteFiles = true
+
+	mgr := task.New(func() int { return 1 })
+	defer mgr.Stop()
+	a := New(Options{Config: cfg, Tasks: mgr, StateDir: t.TempDir()})
+	defer a.Close()
+
+	partsKey := "legacy-unfinalized"
+	hash := sha1.Sum([]byte(partsKey))
+	partsSub := fmt.Sprintf("task_%s_%x_auto", partsKey, hash[:12])
+	videoDir := filepath.Join(outDir, "MY-CODE-001")
+	partsDir := filepath.Join(videoDir, "parts", partsSub)
+	if err := os.MkdirAll(partsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partsDir, "00000.ts"), []byte("ts"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy task with empty OutDir and empty Folder (unfinalized).
+	mgr.Add(&task.Task{
+		ID:       "legacy-1",
+		PartsKey: partsKey,
+		OutDir:   "",
+		Folder:   "",
+		Status:   task.StatusPaused,
+	})
+	if err := a.DeleteTask("legacy-1", true); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	if _, err := os.Stat(videoDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty parent video directory %s pruned, err=%v", videoDir, err)
+	}
+	if _, err := os.Stat(outDir); err != nil {
+		t.Fatalf("outDir itself must remain intact: %v", err)
 	}
 }

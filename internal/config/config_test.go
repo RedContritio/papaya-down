@@ -314,3 +314,89 @@ func TestConfigSaveOwnerOnlyPermissions(t *testing.T) {
 		t.Fatalf("config.yaml perm = %#o, want 0600", perm)
 	}
 }
+
+func TestSearchPrefetchPagesConfig(t *testing.T) {
+	// Default value is 1 (prefetch 1 page before and after).
+	def := Default()
+	if def.Search.PrefetchPages != DefaultSearchPrefetchPages {
+		t.Fatalf("Default().Search.PrefetchPages = %d, want %d", def.Search.PrefetchPages, DefaultSearchPrefetchPages)
+	}
+
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want int
+	}{
+		{name: "missing section uses default 1", yaml: "version: 1\n", want: 1},
+		{name: "explicit zero preserved", yaml: "search:\n  prefetch_pages: 0\n", want: 0},
+		{name: "valid max 3 preserved", yaml: "search:\n  prefetch_pages: 3\n", want: 3},
+		{name: "negative clamped to 0", yaml: "search:\n  prefetch_pages: -2\n", want: 0},
+		{name: "above max clamped to 3", yaml: "search:\n  prefetch_pages: 9\n", want: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseBytes([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("ParseBytes: %v", err)
+			}
+			if cfg.Search.PrefetchPages != tc.want {
+				t.Fatalf("Search.PrefetchPages = %d, want %d", cfg.Search.PrefetchPages, tc.want)
+			}
+		})
+	}
+
+	// Round-trip explicit 0 through Save/Load.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Default()
+	cfg.Search.PrefetchPages = 0
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Search.PrefetchPages != 0 {
+		t.Fatalf("loaded Search.PrefetchPages = %d, want 0", loaded.Search.PrefetchPages)
+	}
+}
+
+func TestHLSCacheConfig(t *testing.T) {
+	def := Default()
+	if def.Cache.HLSMaxGB != DefaultHLSCacheMaxGB || def.Cache.HLSTTLDays != 3 {
+		t.Fatalf("Default().Cache = %+v, want HLSMaxGB=%d HLSTTLDays=3", def.Cache, DefaultHLSCacheMaxGB)
+	}
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want int
+	}{
+		{name: "missing uses default 10", yaml: "version: 1\n", want: 10},
+		{name: "explicit zero disables cache", yaml: "cache:\n  hls_max_gb: 0\n", want: 0},
+		{name: "custom value preserved", yaml: "cache:\n  hls_max_gb: 25\n", want: 25},
+		{name: "negative clamped to 0", yaml: "cache:\n  hls_max_gb: -5\n", want: 0},
+		{name: "above max clamped to 200", yaml: "cache:\n  hls_max_gb: 999\n", want: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseBytes([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("ParseBytes: %v", err)
+			}
+			if cfg.Cache.HLSMaxGB != tc.want {
+				t.Fatalf("Cache.HLSMaxGB = %d, want %d", cfg.Cache.HLSMaxGB, tc.want)
+			}
+		})
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := Default()
+	cfg.Cache.HLSMaxGB = 0
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Cache.HLSMaxGB != 0 {
+		t.Fatalf("loaded Cache.HLSMaxGB = %d, want 0", loaded.Cache.HLSMaxGB)
+	}
+}

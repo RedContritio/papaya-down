@@ -99,6 +99,7 @@ type BootstrapView struct {
 type SettingsPatch struct {
 	Download        *config.Download                `json:"download"`
 	Media           *config.Media                   `json:"media"`
+	Search          *config.Search                  `json:"search"`
 	Groups          *[]config.Group                 `json:"groups"`
 	Sites           *map[string]config.SiteOverride `json:"sites"`
 	Languages       *[]string                       `json:"languages"`
@@ -244,6 +245,7 @@ type CreateTasksResp struct {
 type CacheStatsView struct {
 	PreviewBytes int64 `json:"preview_bytes"`
 	CoverBytes   int64 `json:"cover_bytes"`
+	HLSBytes     int64 `json:"hls_bytes"`
 	TotalBytes   int64 `json:"total_bytes"`
 	Files        int   `json:"files"`
 }
@@ -334,10 +336,12 @@ type QuickAddResp struct {
 }
 
 type Bookmark struct {
-	ID        string `json:"id"`
-	Query     string `json:"query"`
-	Label     string `json:"label"`
-	Kind      string `json:"kind"`
-	Group     string `json:"group"`
-	CreatedAt int64  `json:"created_at"`
+	ID         string  `json:"id"`
+	Query      string  `json:"query"`
+	Label      string  `json:"label"`
+	Kind       string  `json:"kind"`
+	Group      string  `json:"group"`
+	CreatedAt  int64   `json:"created_at"`
+	Score      float64 `json:"score,omitempty"`
+	LastUsedAt int64   `json:"last_used_at,omitempty"`
 }

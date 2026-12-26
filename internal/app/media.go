@@ -40,6 +40,7 @@ func (a *App) Search(ctx context.Context, req SearchReq) (SearchResp, error) {
 	req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
 	if req.Page <= 1 && req.Provider == "" && req.Q != "" {
 		a.RecordSearchHistory(req.Q, req.Group, req.Kind)
+		a.TouchBookmarkForSearch(req.Q, req.Group, req.Kind)
 	}
 	req.Group = strings.TrimSpace(req.Group)
 	if req.Q != "" && req.Group == "" {
@@ -566,18 +567,36 @@ func mediaFetchError(message string, err error) error {
 
 var diskFreeBytes = platform.FreeBytes
 
+// TaskRunnerOptions 配置下载执行器的可选扩展能力。
+type TaskRunnerOptions struct {
+	Sink          storage.Sink
+	WaitPriority  func(ctx context.Context) error
+	ReadCache     func(segURL string) ([]byte, bool)
+	OnLayoutReady func(taskID string, layout *download.PartsLayout)
+	OnLayoutDone  func(taskID string)
+}
+
 // TaskRunner 将 task.Manager 与 download.Run 连接起来（默认使用 storage.LocalSink）。
 func TaskRunner(client *transport.Client, mgr *task.Manager, outdir func() string) task.Runner {
-	return TaskRunnerWithSink(client, mgr, outdir, storage.LocalSink{})
+	return TaskRunnerWithOptions(client, mgr, outdir, TaskRunnerOptions{Sink: storage.LocalSink{}})
 }
 
 // TaskRunnerWithSink 将 task.Manager、download.Run 与可插拔成品投递目标 storage.Sink 连接起来。
 func TaskRunnerWithSink(client *transport.Client, mgr *task.Manager, outdir func() string, sink storage.Sink) task.Runner {
+	return TaskRunnerWithOptions(client, mgr, outdir, TaskRunnerOptions{Sink: sink})
+}
+
+// TaskRunnerWithOptions 将 task.Manager、download.Run、播放优先闸门、HLS 缓存与 Sink 连接起来。
+func TaskRunnerWithOptions(client *transport.Client, mgr *task.Manager, outdir func() string, opts TaskRunnerOptions) task.Runner {
+	sink := opts.Sink
 	if sink == nil {
 		sink = storage.LocalSink{}
 	}
 	return func(ctx context.Context, t *task.Task) task.Result {
 		ctx = publicCtx(ctx)
+		if opts.OnLayoutDone != nil {
+			defer opts.OnLayoutDone(t.ID)
+		}
 		var m resolve.Media
 		if len(t.Media) == 0 {
 			return task.Result{Err: errors.New("任务缺少 media 快照")}
@@ -613,8 +632,15 @@ func TaskRunnerWithSink(client *transport.Client, mgr *task.Manager, outdir func
 		res, err := download.Run(ctx, client, m, download.Request{
 			PartsKey:      t.PartsKey,
 			OutputKey:     t.ID,
-			TargetOut:   targetOut,
-			OnFinalized: func(out string) { mgr.PublishFinalOutput(t, out) },
+			TargetOut:     targetOut,
+			WaitPriority:  opts.WaitPriority,
+			ReadCache:     opts.ReadCache,
+			OnLayoutReady: func(layout *download.PartsLayout) {
+				if opts.OnLayoutReady != nil {
+					opts.OnLayoutReady(t.ID, layout)
+				}
+			},
+			OnFinalized:   func(out string) { mgr.PublishFinalOutput(t, out) },
 			OutDir:        target,
 			Quality:       t.Quality,
 			StrictQuality: t.StrictQuality,

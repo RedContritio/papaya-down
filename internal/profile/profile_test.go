@@ -64,6 +64,51 @@ func TestParseSite(t *testing.T) {
 		s.Search.Filters["legacy_flag"].Value != "flag-val" {
 		t.Fatalf("search options = %+v", s.Search)
 	}
+	if strings.Join(s.Search.SortOrder, ",") != "views" {
+		t.Fatalf("SortOrder = %v, want [views]", s.Search.SortOrder)
+	}
+	if strings.Join(s.Search.FilterOrder, ",") != "hd,legacy_flag" {
+		t.Fatalf("FilterOrder = %v, want [hd legacy_flag]", s.Search.FilterOrder)
+	}
+
+	ordered, err := ParseSite([]byte(`id: ordered
+name: Ordered
+group: video
+search:
+  strategy: html
+  hosts: [ordered.example]
+  path: "/search/{query}"
+  sorts:
+    released_at: released_at
+    published_at: published_at
+    today_views: today_views
+    weekly_views: weekly_views
+    monthly_views: monthly_views
+    views: views
+    saved: saved
+  filters:
+    uncensored:
+      label: 无码
+      value: uncensored-leak
+    subtitled:
+      label: 中字
+      value: chinese-subtitle
+  card:
+    split: 'class="card"'
+    link: 'href="([^"]+)"'
+resolve:
+  strategy: page
+`))
+	if err != nil {
+		t.Fatalf("ParseSite ordered: %v", err)
+	}
+	wantSorts := "released_at,published_at,today_views,weekly_views,monthly_views,views,saved"
+	if got := strings.Join(ordered.Search.SortOrder, ","); got != wantSorts {
+		t.Fatalf("SortOrder = %q, want %q", got, wantSorts)
+	}
+	if got := strings.Join(ordered.Search.FilterOrder, ","); got != "uncensored,subtitled" {
+		t.Fatalf("FilterOrder = %q, want %q", got, "uncensored,subtitled")
+	}
 
 	if _, err := ParseSite([]byte("id: Bad ID\nresolve: {strategy: page}\n")); err == nil {
 		t.Fatalf("expected invalid id error")

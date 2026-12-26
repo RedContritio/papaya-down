@@ -1,4 +1,5 @@
 import { t } from '../i18n/index.js'
+export { bookmarkKey, findBookmark, findHistoryBookmark, normalizeKind } from './bookmarkMatch.js'
 
 const BOOKMARK_KIND_KEYS = {
   cast: 'bookmark.kind.cast',
@@ -25,26 +26,12 @@ export const bookmarkKinds = new Proxy(BOOKMARK_KIND_KEYS, {
 
 export const searchModes = ['keyword', 'cast', 'genre', 'studio', 'director']
 
-export function normalizeKind(kind) {
-  const value = kind?.trim().toLowerCase()
-  return Object.hasOwn(bookmarkKinds, value) ? value : 'keyword'
-}
-
 export function seriesPrefix(value) {
   return value?.trim().match(/^([A-Za-z]{2,10})[-_ ]?\d{2,6}/)?.[1].toUpperCase() || ''
 }
 
 export function inferBookmarkKind(query) {
   return /^[A-Z]{2,10}$/.test(query.trim()) ? 'series' : 'keyword'
-}
-
-export function bookmarkKey(query, group = '', kind = 'keyword') {
-  return JSON.stringify([query.trim().toLowerCase(), group.trim().toLowerCase(), normalizeKind(kind)])
-}
-
-export function findBookmark(bookmarks, query, group = '', kind = 'keyword') {
-  const key = bookmarkKey(query, group, kind)
-  return bookmarks.find(bookmark => bookmarkKey(bookmark.query, bookmark.group, bookmark.kind) === key)
 }
 
 export function bookmarkableQuery(query) {

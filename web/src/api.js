@@ -1,10 +1,7 @@
 import { t } from './i18n/index.js'
+import { resolveBasePath } from './utils/mediaMatch.js'
 
-const BASE = (() => {
-  let p = globalThis.location?.pathname || '/'
-  if (!p.endsWith('/')) p = p.replace(/\/[^/]*$/, '/')
-  return p
-})()
+const BASE = resolveBasePath(globalThis.location?.pathname || '/')
 
 export function url(path) {
   return BASE.replace(/\/+$/, '') + path
@@ -59,9 +56,12 @@ api.tasks = opts => api('/api/v1/tasks', undefined, opts)
 api.cancelTask = id => api(taskPath(id) + '/cancel', {})
 api.retryTask = id => api(taskPath(id) + '/retry', {})
 api.prioritizeTask = id => api(taskPath(id) + '/prioritize', {})
+api.recordTaskPlay = id => api(taskPath(id) + '/play', {})
 api.deleteTask = (id, { deleteFiles = false } = {}) =>
   api(taskPath(id) + (deleteFiles ? '?delete_files=1' : ''), undefined, { method: 'DELETE' })
 api.retryFailedTasks = () => api('/api/v1/tasks/retry-failed', {})
+api.pauseAllTasks = () => api('/api/v1/tasks/pause-all', {})
+api.resumeAllTasks = () => api('/api/v1/tasks/resume-all', {})
 api.rebuildTasks = () => api('/api/v1/tasks/rebuild', {})
 api.batchTasks = payload => api('/api/v1/tasks/batch', payload)
 api.testProxy = proxy => api('/api/v1/proxy/test', { proxy }, { allowResultError: true })

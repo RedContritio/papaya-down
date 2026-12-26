@@ -12,6 +12,7 @@ import (
 
 	"github.com/redcontritio/papaya-down/internal/apperr"
 	"github.com/redcontritio/papaya-down/internal/download"
+	"github.com/redcontritio/papaya-down/internal/profile"
 	"github.com/redcontritio/papaya-down/internal/resolve"
 )
 
@@ -240,7 +241,12 @@ func findExistingDiskVideo(outDir, layout, quality string, media resolve.Media) 
 	if folder == "" {
 		return ""
 	}
-	if stem != "" {
+	targetStreamKey := ""
+	if s, ok := media.EffectiveStream(); ok {
+		targetStreamKey = strings.TrimSpace(s.Key)
+	}
+	isSelectAll := media.StreamMode == profile.SelectAll
+	if stem != "" && !isSelectAll {
 		for _, ext := range []string{".mp4", ".ts", ".mkv"} {
 			p := filepath.Join(folder, stem+ext)
 			if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 0 {
@@ -268,6 +274,14 @@ func findExistingDiskVideo(outDir, layout, quality string, media resolve.Media) 
 		urlMatch := targetURL != "" && favoriteURL(meta.URL) == targetURL
 		slugMatch := media.Slug != "" && strings.EqualFold(strings.TrimSpace(meta.Slug), strings.TrimSpace(media.Slug))
 		if !urlMatch && !slugMatch {
+			continue
+		}
+		metaStreamKey := strings.TrimSpace(meta.StreamKey)
+		if isSelectAll {
+			if targetStreamKey == "" || metaStreamKey == "" || metaStreamKey != targetStreamKey {
+				continue
+			}
+		} else if targetStreamKey != "" && metaStreamKey != "" && metaStreamKey != targetStreamKey {
 			continue
 		}
 		if meta.Video != "" {

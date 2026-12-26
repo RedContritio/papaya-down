@@ -526,10 +526,24 @@ func TestTaskStreamAndCoverHardening(t *testing.T) {
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/sym-dir/stream", nil), http.StatusForbidden)
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/sym-dir/cover", nil), http.StatusForbidden)
 
-	// Direct path outside outDir rejected
-	tasks.Add(&task.Task{ID: "outside", Status: task.StatusDone, OutDir: outsideDir, Folder: outsideSub, Out: filepath.Join(outsideSub, "video.mp4")})
+	// Direct path outside task OutDir rejected
+	tasks.Add(&task.Task{ID: "outside", Status: task.StatusDone, OutDir: outDir, Folder: outsideSub, Out: filepath.Join(outsideSub, "video.mp4")})
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/outside/stream", nil), http.StatusForbidden)
 	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/outside/cover", nil), http.StatusForbidden)
+
+	// Completed task in a previous OutDir (after settings changed OutDir) remains playable & serves cover
+	prevOutDir := t.TempDir()
+	prevJobDir := filepath.Join(prevOutDir, "OLD-001")
+	if err := os.MkdirAll(prevJobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prevMP4 := filepath.Join(prevJobDir, "OLD-001.mp4")
+	prevPoster := filepath.Join(prevJobDir, "poster.jpg")
+	writeFixture(t, prevMP4, previewVideo)
+	writeFixture(t, prevPoster, "\xff\xd8\xff\xe0oldposter")
+	tasks.Add(&task.Task{ID: "prev-outdir", Status: task.StatusDone, OutDir: prevOutDir, Folder: prevJobDir, Out: prevMP4})
+	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/prev-outdir/stream", nil), http.StatusOK)
+	serveRequest(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/tasks/prev-outdir/cover", nil), http.StatusOK)
 }
 
 func TestCSRFProtection(t *testing.T) {
@@ -616,6 +630,59 @@ func TestCSRFProtection(t *testing.T) {
 		req2.Header.Set("Sec-Fetch-Site", "none")
 		req2.Header.Set("Origin", "https://example.com:443")
 		serveRequest(t, handler, req2, http.StatusOK)
+	})
+
+	t.Run("same-origin behind reverse proxy stripping port or rewriting host succeeds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			host   string
+			origin string
+		}{
+			{name: "nginx strips port", host: "192.168.31.8", origin: "http://192.168.31.8:5666"},
+			{name: "gateway rewrites host", host: "localhost", origin: "https://nas.example:62949"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"proxy"}`))
+				req.Host = tc.host
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				req.Header.Set("Origin", tc.origin)
+				serveRequest(t, handler, req, http.StatusOK)
+			})
+		}
+	})
+
+	t.Run("null Origin still rejected with same-origin Sec-Fetch-Site", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"sandbox"}`))
+		req.Host = "127.0.0.1:7272"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "null")
+		checkForbidden(t, req)
+	})
+
+	t.Run("legacy browser without Sec-Fetch-Site handles gateway portless host", func(t *testing.T) {
+		// Gateway channel: proxy_set_header Host $host strips port while hostname still matches.
+		gwReq := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"legacy-gw"}`))
+		gwReq.Host = "192.168.31.8"
+		gwReq.Header.Set("Content-Type", "application/json")
+		gwReq.Header.Set("Origin", "http://192.168.31.8:5666")
+		serveRequest(t, handler, gwReq, http.StatusOK)
+
+		// Gateway channel still rejects cross-host Origin.
+		gwCross := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"legacy-gw-evil"}`))
+		gwCross.Host = "192.168.31.8"
+		gwCross.Header.Set("Content-Type", "application/json")
+		gwCross.Header.Set("Origin", "http://evil.example:5666")
+		checkForbidden(t, gwCross)
+
+		// Direct channel requires exact host+port match when Sec-Fetch-Site is absent.
+		directHandler := srv.Handler(true)
+		directMismatch := httptest.NewRequest(http.MethodPost, "/api/v1/bookmarks", strings.NewReader(`{"query":"legacy-direct"}`))
+		directMismatch.Host = "192.168.31.8"
+		directMismatch.Header.Set("Content-Type", "application/json")
+		directMismatch.Header.Set("Origin", "http://192.168.31.8:8080")
+		serveRequest(t, directHandler, directMismatch, http.StatusForbidden)
 	})
 
 	t.Run("non-browser request succeeds", func(t *testing.T) {
@@ -1340,6 +1407,49 @@ func TestBatchTaskRoutes(t *testing.T) {
 	}
 }
 
+func TestPauseAllAndResumeAllRoutes(t *testing.T) {
+	srv, mgr := newTestServer(t, "", "")
+	handler := srv.Handler(false)
+	mgr.Add(&task.Task{ID: "q1", Status: task.StatusQueued, Phase: "queued"})
+	mgr.Add(&task.Task{ID: "q2", Status: task.StatusQueued, Phase: "queued"})
+	mgr.Add(&task.Task{ID: "e1", Status: task.StatusError, Phase: "error"})
+	mgr.Add(&task.Task{ID: "d1", Status: task.StatusDone, Phase: "done"})
+
+	postCount := func(action string, want int) {
+		t.Helper()
+		w := serveRequest(t, handler, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/"+action, nil), http.StatusOK)
+		var resp struct {
+			Count int `json:"count"`
+		}
+		decodeResponse(t, w, &resp)
+		if resp.Count != want {
+			t.Fatalf("%s count = %d, want %d", action, resp.Count, want)
+		}
+	}
+
+	postCount("pause-all", 2)
+	postCount("pause-all", 0)
+	for _, id := range []string{"q1", "q2"} {
+		if job, ok := mgr.Get(id); !ok || job.Status != task.StatusPaused || job.AutoResume {
+			t.Fatalf("after pause-all %s = %+v", id, job)
+		}
+	}
+	if job, _ := mgr.Get("e1"); job.Status != task.StatusError {
+		t.Fatalf("error task should stay error after pause-all: %+v", job)
+	}
+
+	postCount("resume-all", 2)
+	postCount("resume-all", 0)
+	for _, id := range []string{"q1", "q2"} {
+		if job, ok := mgr.Get(id); !ok || job.Status != task.StatusQueued {
+			t.Fatalf("after resume-all %s = %+v", id, job)
+		}
+	}
+	if job, _ := mgr.Get("e1"); job.Status != task.StatusError {
+		t.Fatalf("error task should stay error after resume-all: %+v", job)
+	}
+}
+
 func TestPrioritizeTaskRoute(t *testing.T) {
 	srv, mgr := newTestServer(t, "", "")
 	handler := srv.Handler(false)
@@ -1357,6 +1467,12 @@ func TestPrioritizeTaskRoute(t *testing.T) {
 	if p.Status != task.StatusQueued || p.Priority <= q.Priority || q.Priority <= 0 {
 		t.Fatalf("priorities = queued:%+v paused:%+v", q, p)
 	}
+
+	serveRequest(t, handler, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/done/play", nil), http.StatusOK)
+	if tk, ok := mgr.Get("done"); !ok || tk.PlayScore != 1.0 || tk.LastPlayed == 0 {
+		t.Fatalf("played task = %+v, want PlayScore=1.0 & LastPlayed>0", tk)
+	}
+	serveRequest(t, handler, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/missing/play", nil), http.StatusNotFound)
 }
 
 func TestProxySettingsAndProbeRoutes(t *testing.T) {
@@ -1670,5 +1786,87 @@ func TestHandlerCreateTasksBatchOptionsAndManualPause(t *testing.T) {
 				t.Fatalf("error response = %+v, want code=invalid_input", errResp)
 			}
 		})
+	}
+}
+
+func TestPutSettingsPopulatesChannelAndHostScript(t *testing.T) {
+	dir := t.TempDir()
+	hostScript := filepath.Join(dir, "host.js")
+	writeFixture(t, hostScript, "console.log('host');")
+	cfg := config.Default()
+	cfg.Download.OutDir = filepath.Join(dir, "out")
+	a := app.New(app.Options{Config: cfg, StateDir: dir})
+	defer a.Close()
+
+	srv := New(Options{App: a, HostScript: hostScript})
+	handler := srv.HandlerWithChannel(false, ChannelGateway)
+
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/settings", strings.NewReader(`{"resume_on_start":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := serveRequest(t, handler, req, http.StatusOK)
+
+	var view app.BootstrapView
+	decodeResponse(t, w, &view)
+	if view.Channel != ChannelGateway {
+		t.Fatalf("PUT /api/v1/settings channel = %q, want %q", view.Channel, ChannelGateway)
+	}
+	if !view.HostScript {
+		t.Fatal("PUT /api/v1/settings host_script = false, want true")
+	}
+}
+
+func TestHLSSegmentCachedRangeAndHead(t *testing.T) {
+	t.Setenv("PAPAYA_DOWN_ALLOW_PRIVATE_URLS", "1")
+	payload := append([]byte{0x47}, []byte("0123456789abcdef0123456789abcdef")...)
+	var hits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	client, err := transport.New(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Cache.HLSMaxGB = 1
+	a := app.New(app.Options{Config: cfg, StateDir: t.TempDir(), Client: client})
+	defer a.Close()
+
+	handler := New(Options{App: a}).Handler(false)
+	segURL := "/api/v1/hls/segment?url=" + url.QueryEscape(upstream.URL+"/chunk.ts")
+
+	// First GET populates local cache.
+	w1 := serveRequest(t, handler, httptest.NewRequest(http.MethodGet, segURL, nil), http.StatusOK)
+	if w1.Body.String() != string(payload) {
+		t.Fatalf("GET #1 body mismatch")
+	}
+
+	// Range GET hits local cache via http.ServeContent (206 Partial Content, zero extra upstream hit).
+	rangeReq := httptest.NewRequest(http.MethodGet, segURL, nil)
+	rangeReq.Header.Set("Range", "bytes=1-8")
+	w2 := serveRequest(t, handler, rangeReq, http.StatusPartialContent)
+	if got := w2.Body.String(); got != string(payload[1:9]) {
+		t.Fatalf("Range body = %q, want %q", got, string(payload[1:9]))
+	}
+	if got := w2.Header().Get("Content-Range"); got != "bytes 1-8/33" {
+		t.Fatalf("Content-Range = %q, want bytes 1-8/33", got)
+	}
+	if got := w2.Header().Get("Content-Type"); got != "video/mp2t" {
+		t.Fatalf("Content-Type = %q, want video/mp2t", got)
+	}
+
+	// HEAD hits local cache and returns empty body with Content-Length.
+	w3 := serveRequest(t, handler, httptest.NewRequest(http.MethodHead, segURL, nil), http.StatusOK)
+	if w3.Body.Len() != 0 {
+		t.Fatalf("HEAD body len = %d, want 0", w3.Body.Len())
+	}
+	if got := w3.Header().Get("Content-Length"); got != "33" {
+		t.Fatalf("HEAD Content-Length = %q, want 33", got)
+	}
+	if hits != 1 {
+		t.Fatalf("upstream hits = %d, want 1", hits)
 	}
 }

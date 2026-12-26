@@ -105,6 +105,7 @@ func TestDiskCachePersistenceReconcileAndLargeEntry(t *testing.T) {
 	if !c1.Touch(dir, "big.mp4", ttl) {
 		t.Fatal("expected big.mp4 hit")
 	}
+	c1.Flush()
 
 	// 重启后新实例从 .s3fifo.json 恢复队列与 freq，且对账磁盘新增文件
 	writeCacheBytes(t, dir, "untracked.mp4", 40)
@@ -112,12 +113,110 @@ func TestDiskCachePersistenceReconcileAndLargeEntry(t *testing.T) {
 	c2.now = func() time.Time { return now }
 	c2.Prune(dir, ttl)
 
-	if len(c2.small) != 2 || c2.small[0].Key != "big.mp4" || c2.small[0].Freq != 1 {
-		t.Fatalf("unexpected reconciled small queue: %+v", c2.small)
+	small := c2.small.slice()
+	if len(small) != 2 || small[0].Key != "big.mp4" || small[0].Freq != 1 {
+		t.Fatalf("unexpected reconciled small queue: %+v", small)
 	}
 	// 统计接口应忽略隐藏文件 .s3fifo.json
 	bytes, count := cacheDirStats(dir)
 	if bytes != 190 || count != 2 {
 		t.Fatalf("cacheDirStats = (%d, %d), want (190, 2)", bytes, count)
+	}
+}
+
+func TestDiskCacheDebouncedFlushAndClearCancelsTimer(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ttl := 24 * time.Hour
+
+	c := newDiskCache(1024)
+	c.now = func() time.Time { return now }
+	c.flushDelay = 40 * time.Millisecond
+
+	writeCacheBytes(t, dir, "a.seg", 100)
+	c.Put(dir, "a.seg", 100, ttl)
+
+	// Put must NOT rewrite .s3fifo.json synchronously.
+	indexPath := filepath.Join(dir, s3fifoIndexFile)
+	if _, err := os.Stat(indexPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no synchronous .s3fifo.json write on Put, err=%v", err)
+	}
+
+	// Wait for debounced async flush.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(indexPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(indexPath); err != nil {
+		t.Fatalf("expected debounced flush to create .s3fifo.json: %v", err)
+	}
+
+	// Put another entry then immediately Clear: pending flush timer must be canceled
+	// and must not recreate .s3fifo.json afterward.
+	writeCacheBytes(t, dir, "b.seg", 100)
+	c.Put(dir, "b.seg", 100, ttl)
+	if err := c.Clear(dir); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if _, err := os.Stat(indexPath); !os.IsNotExist(err) {
+		t.Fatalf("expected .s3fifo.json absent after Clear, err=%v", err)
+	}
+}
+
+func TestDiskCacheRunningBytesAccuracy(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ttl := 24 * time.Hour
+
+	c := newDiskCache(500)
+	c.now = func() time.Time { return now }
+	c.flushDelay = time.Hour // keep async timer quiet until Flush
+	defer c.Flush()
+
+	writeCacheBytes(t, dir, "a.seg", 100)
+	c.Put(dir, "a.seg", 100, ttl)
+	writeCacheBytes(t, dir, "b.seg", 150)
+	c.Put(dir, "b.seg", 150, ttl)
+	if c.small.bytes != 250 || c.main.bytes != 0 {
+		t.Fatalf("running bytes = (small=%d, main=%d), want (250, 0)", c.small.bytes, c.main.bytes)
+	}
+
+	// Overwrite existing entry with new size updates running total accurately.
+	writeCacheBytes(t, dir, "a.seg", 200)
+	c.Put(dir, "a.seg", 200, ttl)
+	if c.small.bytes != 350 || c.main.bytes != 0 {
+		t.Fatalf("after resize = (small=%d, main=%d), want (350, 0)", c.small.bytes, c.main.bytes)
+	}
+
+	// Delete updates running total accurately.
+	c.Delete(dir, "b.seg")
+	if c.small.bytes != 200 || c.small.len != 1 {
+		t.Fatalf("after delete = (small=%d, len=%d), want (200, 1)", c.small.bytes, c.small.len)
+	}
+
+	// TTL expiry via Touch removes entry and zeroes running bytes.
+	now = now.Add(25 * time.Hour)
+	if c.Touch(dir, "a.seg", ttl) {
+		t.Fatal("expected a.seg expired")
+	}
+	if c.small.bytes != 0 || c.main.bytes != 0 || len(c.entries) != 0 {
+		t.Fatalf("after TTL expire = (small=%d, main=%d, entries=%d), want all 0", c.small.bytes, c.main.bytes, len(c.entries))
+	}
+}
+
+func TestPruneKeepsPendingHits(t *testing.T) {
+	dir := t.TempDir()
+	c := newDiskCache(1024)
+	writeCacheBytes(t, dir, "clip", 10)
+	c.Put(dir, "clip", 10, 0)
+	c.Flush()
+	c.Touch(dir, "clip", 0)
+	c.Prune(dir, 0)
+	if _, ent := c.findLocked("clip"); ent == nil || ent.Freq != 1 {
+		t.Fatalf("lost pending hit: %+v", ent)
 	}
 }

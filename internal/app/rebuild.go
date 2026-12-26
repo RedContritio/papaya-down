@@ -300,33 +300,43 @@ func (a *App) RebuildCompletedTasks() (RebuildTasksResp, error) {
 	return resp, nil
 }
 
-// TaskCoverPath 返回已完成任务目录内的本地海报路径（供 /api/v1/tasks/{id}/cover 读取）。
-func (a *App) TaskCoverPath(id string) (string, error) {
+// TaskCoverInfo 返回任务所属下载目录、本地海报路径与状态（供 /api/v1/tasks/{id}/cover 读取）。
+func (a *App) TaskCoverInfo(id string) (outDir, path string, status task.Status, err error) {
 	if a.opts.Tasks == nil {
-		return "", apperr.New(apperr.CodeInternal, "任务管理器未初始化")
+		return "", "", "", apperr.New(apperr.CodeInternal, "任务管理器未初始化")
 	}
 	tk, ok := a.opts.Tasks.Get(id)
 	if !ok {
-		return "", apperr.New(apperr.CodeNotFound, "任务不存在")
+		return "", "", "", apperr.New(apperr.CodeNotFound, "任务不存在")
+	}
+	outDir = strings.TrimSpace(tk.OutDir)
+	if outDir == "" {
+		outDir = a.OutDirAbs()
 	}
 	folder := strings.TrimSpace(tk.Folder)
 	if folder == "" && tk.Out != "" {
 		folder = filepath.Dir(tk.Out)
 	}
 	if folder == "" {
-		return "", apperr.New(apperr.CodeNotFound, "封面不存在")
+		return outDir, "", tk.Status, apperr.New(apperr.CodeNotFound, "封面不存在")
 	}
 	folderRoot, err := os.OpenRoot(folder)
 	if err != nil {
-		return "", apperr.New(apperr.CodeNotFound, "封面不存在")
+		return outDir, "", tk.Status, apperr.New(apperr.CodeNotFound, "封面不存在")
 	}
 	defer folderRoot.Close()
 	for _, name := range []string{"poster.jpg", "thumb.jpg", "fanart.jpg"} {
 		if st, err := folderRoot.Lstat(name); err == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() && st.Size() > 0 {
-			return filepath.Join(folder, name), nil
+			return outDir, filepath.Join(folder, name), tk.Status, nil
 		}
 	}
-	return "", apperr.New(apperr.CodeNotFound, "封面不存在")
+	return outDir, "", tk.Status, apperr.New(apperr.CodeNotFound, "封面不存在")
+}
+
+// TaskCoverPath 返回已完成任务目录内的本地海报路径（供 /api/v1/tasks/{id}/cover 读取）。
+func (a *App) TaskCoverPath(id string) (string, error) {
+	_, path, _, err := a.TaskCoverInfo(id)
+	return path, err
 }
 
 func readBoundedRegularFile(rootFS *os.Root, relSlash string, maxBytes int64) ([]byte, error) {

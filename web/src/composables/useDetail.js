@@ -1,13 +1,14 @@
 import { computed, ref, watch } from 'vue'
-import { showToast } from 'vant'
 import { api } from '../api'
 import { t } from '../i18n/index.js'
 import { stopAllCardPreviews } from './useCardPreview'
-import { playableVariant } from '../utils/format'
+import { findTaskForMedia, playableVariant } from '../utils/format'
+import { notify } from '../utils/notify'
 
 const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000
 
 export function useDetail({
+  tasks,
   creating,
   createTasks,
   showCreatedTasks,
@@ -64,9 +65,21 @@ export function useDetail({
     const remembered = streamQualities.value[streamId]
     if (remembered && variants.value.some(v => v.label === remembered && playableVariant(v))) {
       quality.value = remembered
-    } else {
-      quality.value = variants.value.find(playableVariant)?.label || 'auto'
+      return
     }
+    const st = streams.value.find(s => s.id === streamId) || streams.value[0] || null
+    const existing = detail.value?.kind === 'single'
+      ? findTaskForMedia(tasks?.value, detail.value, { streamKey: st?.key || '', latestFirst: true })
+      : undefined
+    if (existing?.quality) {
+      const qLower = existing.quality.toLowerCase()
+      const matched = variants.value.find(v => v.label.toLowerCase() === qLower && playableVariant(v))
+      if (matched) {
+        quality.value = matched.label
+        return
+      }
+    }
+    quality.value = variants.value.find(playableVariant)?.label || 'auto'
   }
 
   function applyDetail(r) {
@@ -120,7 +133,7 @@ export function useDetail({
     } catch (e) {
       if (reqId !== probeRequest || probeController?.signal?.aborted) return
       if (e?.status === 409 || e?.code === 'conflict') {
-        showToast(t('detail.snapshotExpired'))
+        notify(t('detail.snapshotExpired'))
         if (detailSource.value) openDetail(detailSource.value, { bypassCache: true })
         return
       }
@@ -205,12 +218,12 @@ export function useDetail({
     if (!detail.value || creating.value) return
     const isSeries = detail.value.kind === 'series'
     if (isSeries && episodeSel.value.length === 0) {
-      showToast(t('detail.selectEpisodes'))
+      notify(t('detail.selectEpisodes'))
       return
     }
     const isMultiStream = !isSeries && streams.value.length > 1 && detail.value.stream_mode === 'all'
     if (isMultiStream && streamSel.value.length === 0) {
-      showToast(t('detail.selectStreams'))
+      notify(t('detail.selectStreams'))
       return
     }
 
@@ -245,7 +258,7 @@ export function useDetail({
       }
     } catch (e) {
       if (e?.status === 409 || e?.code === 'conflict') {
-        showToast(t('detail.snapshotExpired'))
+        notify(t('detail.snapshotExpired'))
         if (detailSource.value) openDetail(detailSource.value, { bypassCache: true })
         return
       }

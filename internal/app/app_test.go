@@ -317,26 +317,36 @@ func TestUpdateSettingsPersistsAndClearsPageCache(t *testing.T) {
 	download.OutDir = filepath.Join(a.StateDir(), "downloads")
 	download.MaxTasks = 3
 	cache := config.Cache{PageTTLMinutes: 0, CoverTTLMinutes: 15}
+	searchCfg := config.Search{PrefetchPages: 3}
 	selftestMinutes, resume := 23, true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	view, err := a.UpdateSettings(ctx, SettingsPatch{
-		Download: &download, Cache: &cache, SelftestMinutes: &selftestMinutes, ResumeOnStart: &resume,
+		Download: &download, Search: &searchCfg, Cache: &cache, SelftestMinutes: &selftestMinutes, ResumeOnStart: &resume,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.Settings == nil || view.Settings.Server.Token != "" || a.MaxTasks() != 3 || a.OutDirAbs() != download.OutDir {
+	if view.Settings == nil || view.Settings.Server.Token != "" || a.MaxTasks() != 3 || a.OutDirAbs() != download.OutDir || view.Settings.Search.PrefetchPages != 3 {
 		t.Fatalf("unexpected runtime settings: %+v", view.Settings)
 	}
 	saved, err := config.Load(a.opts.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.Download != download || saved.Cache != cache || saved.SelftestMinutes != selftestMinutes ||
+	if saved.Download != download || saved.Search != searchCfg || saved.Cache != cache || saved.SelftestMinutes != selftestMinutes ||
 		saved.ResumeOnStart != resume || saved.Server.Token != "test-token" {
 		t.Fatalf("unexpected persisted settings: %+v", saved)
+	}
+	// Verify disabling prefetch (0) and clamping (>3) persist cleanly.
+	zeroPrefetch := config.Search{PrefetchPages: 0}
+	if view, err = a.UpdateSettings(ctx, SettingsPatch{Search: &zeroPrefetch}); err != nil || view.Settings.Search.PrefetchPages != 0 {
+		t.Fatalf("UpdateSettings prefetch=0: view=%+v err=%v", view.Settings, err)
+	}
+	highPrefetch := config.Search{PrefetchPages: 9}
+	if view, err = a.UpdateSettings(ctx, SettingsPatch{Search: &highPrefetch}); err != nil || view.Settings.Search.PrefetchPages != config.MaxSearchPrefetchPages {
+		t.Fatalf("UpdateSettings prefetch=9: view=%+v err=%v", view.Settings, err)
 	}
 	if _, ok := a.pages.Get("page"); ok {
 		t.Fatal("disabling page caching retained an existing entry")
@@ -1044,7 +1054,7 @@ func TestTaskLivePlaylistDoneTSFallback(t *testing.T) {
 		Out:    tsPath,
 		Total:  10,
 	})
-	body, err := a.TaskLivePlaylist("ts-done")
+	body, err := a.TaskLivePlaylist(context.Background(), "ts-done")
 	if err != nil {
 		t.Fatalf("TaskLivePlaylist(ts-done) = %v", err)
 	}
@@ -1142,6 +1152,52 @@ func TestBookmarksLimit(t *testing.T) {
 	requireAppError(t, err, apperr.CodeNotFound)
 }
 
+func TestBookmarksFrecencyOrdering(t *testing.T) {
+	a := newTestApp(t)
+	now := time.Now().UnixMilli()
+	dayMs := int64(24 * time.Hour / time.Millisecond)
+
+	// Seed 3 bookmarks:
+	// - oldFrequent: used heavily 21 days ago (3 half-lives -> decayed to ~1/8)
+	// - steady: used moderately yesterday
+	// - seriesTag: series kind, touched via keyword search
+	a.bookmarks = []Bookmark{
+		{ID: "old", Query: "OldFav", Label: "OldFav", Kind: "cast", Group: "jav", CreatedAt: now - 30*dayMs, Score: 4.0, LastUsedAt: now - 21*dayMs},
+		{ID: "steady", Query: "Steady", Label: "Steady", Kind: "studio", Group: "jav", CreatedAt: now - 10*dayMs, Score: 2.5, LastUsedAt: now - 1*dayMs},
+		{ID: "series", Query: "CAWB", Label: "CAWB", Kind: "series", Group: "jav", CreatedAt: now - 5*dayMs, Score: 1.0, LastUsedAt: now - 5*dayMs},
+	}
+	if err := a.saveBookmarks(a.bookmarks); err != nil {
+		t.Fatal(err)
+	}
+
+	got := a.ListBookmarks()
+	if got[0].ID != "steady" || got[1].ID != "series" || got[2].ID != "old" {
+		t.Fatalf("initial frecency order = [%s %s %s], want [steady series old]", got[0].ID, got[1].ID, got[2].ID)
+	}
+
+	// Searching CAWB in keyword mode matches the series bookmark and boosts its score above steady after 3 uses.
+	for i := 0; i < 3; i++ {
+		if !a.touchBookmarkAt("cawb", "jav", "keyword", now+int64(i)) {
+			t.Fatalf("touchBookmarkAt CAWB (%d) returned false", i)
+		}
+	}
+	got = a.ListBookmarks()
+	if got[0].ID != "series" || got[1].ID != "steady" || got[2].ID != "old" {
+		t.Fatalf("after touching series order = [%s %s %s], want [series steady old]", got[0].ID, got[1].ID, got[2].ID)
+	}
+
+	// Unmatched query does not touch anything.
+	if a.touchBookmarkAt("unknown", "jav", "keyword", now+10) {
+		t.Fatalf("unexpected match for unknown bookmark")
+	}
+
+	// Persisted order and score survive reopen.
+	reopened := New(a.opts).ListBookmarks()
+	if len(reopened) != 3 || reopened[0].ID != "series" || reopened[0].Score < 3.0 {
+		t.Fatalf("reopened bookmarks = %+v", reopened)
+	}
+}
+
 func TestFavorites(t *testing.T) {
 	a := newTestApp(t)
 	if list := a.ListFavorites(); list == nil || len(list) != 0 {
@@ -1198,9 +1254,14 @@ func TestBookmarksKeepDistinctKinds(t *testing.T) {
 		t.Fatalf("studio bookmark = %+v, list = %+v, error = %v", studio, list, err)
 	}
 	updated, list, err := a.AddBookmark(AddBookmarkReq{Query: "real works", Group: "MAIN", Kind: "unknown"})
+	if err != nil || updated.Score <= keyword.Score || updated.LastUsedAt != updated.CreatedAt {
+		t.Fatalf("updated keyword frecency = %+v, prev = %+v, error = %v", updated, keyword, err)
+	}
 	keyword.Label = "real works"
 	keyword.CreatedAt = updated.CreatedAt
-	if err != nil || !reflect.DeepEqual(updated, keyword) || !reflect.DeepEqual(list, []Bookmark{keyword, studio}) {
+	keyword.Score = updated.Score
+	keyword.LastUsedAt = updated.LastUsedAt
+	if !reflect.DeepEqual(updated, keyword) || !reflect.DeepEqual(list, []Bookmark{keyword, studio}) {
 		t.Fatalf("keyword bookmark = %+v, list = %+v, error = %v", updated, list, err)
 	}
 }

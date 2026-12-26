@@ -26,7 +26,12 @@ const catalogs = {
 }
 
 const KNOWN_SERVER_MESSAGES_EN = new Map([
+  ['排队中', 'Queued'],
   ['已排队', 'Queued'],
+  ['已重新排队', 'Queued'],
+  ['已让位排队', 'Queued'],
+  ['让位排队中…', 'Queued'],
+  ['启动自动续传', 'Queued'],
   ['已暂停', 'Paused'],
   ['已暂停，已保留进度', 'Paused, progress saved'],
   ['正在暂停…', 'Pausing…'],

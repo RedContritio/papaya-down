@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -215,6 +216,15 @@ resolve:
 	}
 	if _, err := os.Stat(saved.Path); err != nil {
 		t.Fatalf("saved backup file missing at %s: %v", saved.Path, err)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(saved.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("saved backup ZIP perm = %#o, want 0600", st.Mode().Perm())
+		}
 	}
 	gotTasks := mgr2.List()
 	if len(gotTasks) != 2 {
@@ -632,15 +642,23 @@ func TestRestoreBackupSanitizesUntrustedPathsAndPolicyAndSnapshots(t *testing.T)
 }
 
 func TestRestoreBackupRollbackOnFailure(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod read-only dir test requires non-root unix")
+	}
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	sitesDir := filepath.Join(dir, "sites")
-	tasksPath := filepath.Join(dir, "tasks.json")
+	tasksDir := filepath.Join(dir, "tasks-store")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tasksPath := filepath.Join(tasksDir, "tasks.json")
 
 	origCfg := config.Default()
 	origCfg.Download.Quality = "480p"
 	origCfg.Download.SpeedLimitKB = 64
 	origCfg.Download.MinFreeGB = 5
+	origCfg.Cache.HLSMaxGB = 2
 	origCfg.Download.OutDir = filepath.Join(dir, "orig-downloads")
 	if err := origCfg.Save(cfgPath); err != nil {
 		t.Fatal(err)
@@ -704,6 +722,7 @@ func TestRestoreBackupRollbackOnFailure(t *testing.T) {
 	newCfg.Download.Quality = "2160p"
 	newCfg.Download.SpeedLimitKB = 999
 	newCfg.Download.MinFreeGB = 20
+	newCfg.Cache.HLSMaxGB = 7
 	newCfg.Download.OutDir = filepath.Join(dir, "new-downloads")
 	newCfgBytes, err := yaml.Marshal(newCfg)
 	if err != nil {
@@ -720,21 +739,29 @@ func TestRestoreBackupRollbackOnFailure(t *testing.T) {
 		"tasks.json":          `{"version":1,"tasks":[{"id":"new-task","url":"https://new.example/v/2","title":"New Task","status":"done"}]}`,
 	})
 
-	// Force tasks.SaveNow() to fail at the very last commit step by placing a directory at tasks.json.tmp.
-	blocker := tasksPath + ".tmp"
-	if err := os.Mkdir(blocker, 0o755); err != nil {
+	// Force tasks.SaveNow() to fail at the very last commit step by making tasksDir read-only.
+	if err := os.Chmod(tasksDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(blocker)
+	defer func() { _ = os.Chmod(tasksDir, 0o755) }()
 
 	if _, err := a.RestoreBackupBytes(context.Background(), blob); err == nil {
-		t.Fatal("expected RestoreBackupBytes to fail when tasks.json.tmp is blocked")
+		t.Fatal("expected RestoreBackupBytes to fail when tasksDir is read-only")
+	}
+	if err := os.Chmod(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify EVERYTHING rolled back cleanly in memory and on disk.
 	gotCfg := a.configSnapshot()
 	if gotCfg.Download.Quality != "480p" || gotCfg.Download.SpeedLimitKB != 64 || gotCfg.Download.MinFreeGB != 5 {
 		t.Fatalf("config not rolled back in memory: %+v", gotCfg.Download)
+	}
+	a.hlsCache.mu.Lock()
+	gotHLSMax := a.hlsCache.maxBytes
+	a.hlsCache.mu.Unlock()
+	if gotHLSMax != 2<<30 {
+		t.Fatalf("hlsCache.maxBytes = %d, want %d after rollback", gotHLSMax, int64(2<<30))
 	}
 	if mgr.MinFreeGB() != 5 {
 		t.Fatalf("tasks MinFreeGB = %d, want 5", mgr.MinFreeGB())
@@ -802,6 +829,84 @@ func TestSaveBackupToDirDistinctFilenamesInSameSecond(t *testing.T) {
 	for _, p := range []string{first.Path, second.Path} {
 		if _, err := os.Stat(p); err != nil {
 			t.Fatalf("saved backup file missing at %s: %v", p, err)
+		}
+	}
+}
+
+func TestRestoreBackupUpdatesHLSCacheAndClearsLiveSessions(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Cache.HLSMaxGB = 1
+	a := New(Options{Config: cfg, StateDir: dir})
+	defer a.Close()
+
+	a.liveMu.Lock()
+	a.liveSessions["stale-task"] = &liveSession{fingerprint: "fp", lastUsed: time.Now()}
+	a.liveMu.Unlock()
+
+	newCfg := config.Default()
+	newCfg.Cache.HLSMaxGB = 4
+	cfgBytes, err := yaml.Marshal(newCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := makeBackupZipForTest(t, map[string]string{
+		"backup.json": `{"version":1}`,
+		"config.yaml": string(cfgBytes),
+	})
+	if _, err := a.RestoreBackupBytes(context.Background(), blob); err != nil {
+		t.Fatalf("RestoreBackupBytes: %v", err)
+	}
+	a.hlsCache.mu.Lock()
+	gotMax := a.hlsCache.maxBytes
+	a.hlsCache.mu.Unlock()
+	if gotMax != 4<<30 {
+		t.Fatalf("hlsCache.maxBytes = %d, want %d", gotMax, int64(4<<30))
+	}
+	a.liveMu.Lock()
+	nLive := len(a.liveSessions)
+	a.liveMu.Unlock()
+	if nLive != 0 {
+		t.Fatalf("expected liveSessions cleared after restore, got %d", nLive)
+	}
+}
+
+func TestAppCloseFlushesDirtyDiskCaches(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Cache.HLSMaxGB = 1
+	a := New(Options{Config: cfg, StateDir: dir})
+	a.hlsCache.flushDelay = time.Hour
+	a.previewCache.flushDelay = time.Hour
+	a.coverCache.flushDelay = time.Hour
+
+	for _, pair := range []struct {
+		cache *diskCache
+		sub   string
+		name  string
+	}{
+		{a.hlsCache, "hls", "a.seg"},
+		{a.previewCache, "preview", "a.mp4"},
+		{a.coverCache, "cover", "a.img"},
+	} {
+		subDir := filepath.Join(cfg.CacheDir(dir), pair.sub)
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, pair.name), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pair.cache.Put(subDir, pair.name, 4, time.Hour)
+		if _, err := os.Stat(filepath.Join(subDir, s3fifoIndexFile)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s not flushed yet before Close", pair.sub)
+		}
+	}
+
+	a.Close()
+	for _, sub := range []string{"hls", "preview", "cover"} {
+		idx := filepath.Join(cfg.CacheDir(dir), sub, s3fifoIndexFile)
+		if _, err := os.Stat(idx); err != nil {
+			t.Fatalf("expected %s flushed on App.Close(): %v", idx, err)
 		}
 	}
 }

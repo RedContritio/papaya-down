@@ -2,6 +2,7 @@
 package download
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha1"
 	"errors"
@@ -42,8 +43,11 @@ type Request struct {
 	OutputKey    string
 	TargetOut    string
 	Limiter      *transport.RateLimiter
-	OnStageReady func(string)
-	OnFinalized  func(string)
+	WaitPriority func(ctx context.Context) error
+	ReadCache     func(segURL string) ([]byte, bool)
+	OnLayoutReady func(*PartsLayout)
+	OnStageReady  func(string)
+	OnFinalized   func(string)
 	OutDir        string
 	Layout        string
 	Quality       string
@@ -55,6 +59,92 @@ type Request struct {
 	NFO          bool
 	Transcode    string
 	KeepParts    bool
+}
+
+var (
+	remuxSem     = make(chan struct{}, 1)
+	transcodeSem = make(chan struct{}, 1)
+)
+
+// PartsLayout 描述某个下载任务解析后的播放列表与分片本地目录映射，
+// 供 download.Run 与「边下边播」直播代理严格共享同一套 parts 目录路径。
+type PartsLayout struct {
+	Label    string
+	Master   string
+	Referer  string
+	Playlist *hls.Playlist
+	Segments []hls.Segment
+	PartsDir string
+	CacheDir string
+	InitPath string
+}
+
+// ResolvePartsLayout 解析媒体流变体播放列表并计算与 download.Run 完全一致的分片目录布局。
+func ResolvePartsLayout(ctx context.Context, client Client, m resolve.Media, req Request) (*PartsLayout, error) {
+	if req.OutDir == "" {
+		req.OutDir = "downloads"
+	}
+	stream, ok := m.EffectiveStream()
+	if !ok || stream.URL == "" {
+		return nil, fmt.Errorf("没有播放地址（stream 为空）")
+	}
+	master := stream.URL
+	referer := m.StreamReferer(stream)
+	variant, pl, err := resolveVariantPlaylist(ctx, client, master, referer, req.Quality, req.StrictQuality)
+	if err != nil {
+		return nil, err
+	}
+	label := variant.Label
+	if label == "" || label == "auto" {
+		label = fmt.Sprintf("%dp", variant.Height)
+	}
+	if label == "0p" {
+		label = "auto"
+	}
+	segments := pl.Segments
+	if req.Limit > 0 && req.Limit < len(segments) {
+		segments = segments[:req.Limit]
+	}
+	layout := config.NormalizeLayout(req.Layout)
+	root, _ := outputLocation(req.OutDir, layout, label, m)
+	sum := sha1.Sum([]byte(master))
+	partsRoot := filepath.Join(root, "parts")
+	partsName := fmt.Sprintf("%s_%x", label, sum[:4])
+	if req.PartsKey != "" {
+		keyHash := sha1.Sum([]byte(req.PartsKey))
+		partsName = fmt.Sprintf("task_%s_%x_%s_%x", safeName(req.PartsKey), keyHash[:12], label, sum[:12])
+	}
+	partsDir := filepath.Join(partsRoot, partsName)
+	cacheDir := partsDir
+	initPath := ""
+	if pl.Init != "" {
+		initHash := sha1.Sum([]byte(pl.Init))
+		cacheDir = filepath.Join(partsDir, fmt.Sprintf("map_%x", initHash))
+		initPath = filepath.Join(cacheDir, fmt.Sprintf("init_%x.mp4", initHash[:6]))
+	}
+	return &PartsLayout{
+		Label:    label,
+		Master:   master,
+		Referer:  referer,
+		Playlist: &pl,
+		Segments: segments,
+		PartsDir: partsDir,
+		CacheDir: cacheDir,
+		InitPath: initPath,
+	}, nil
+}
+
+// SegmentPath 返回分片 i 在 cacheDir 中的落盘路径（与 download.Run 完全一致）。
+func SegmentPath(cacheDir string, i int, segURL string) string {
+	return filepath.Join(cacheDir, urltool.SegName(i, segURL))
+}
+
+// WritePart 原子写入单个解密分片文件到 parts 目录。
+func WritePart(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writePart(path, data)
 }
 
 type Options = Request
@@ -136,24 +226,12 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 	master := stream.URL
 	referer := m.StreamReferer(stream)
 	em.emit(Progress{Phase: "probe", Message: "正在解析播放列表…"}, true)
-	info, err := hls.ListVariants(ctx, client, master, referer)
+	variant, pl, err := resolveVariantPlaylist(ctx, client, master, referer, req.Quality, req.StrictQuality)
 	if err != nil {
-		return Result{}, fmt.Errorf("获取清晰度失败: %w", err)
+		return Result{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
-	}
-	variant, ok := pickVariantStrict(info.Variants, req.Quality, req.StrictQuality)
-	if !ok {
-		if req.StrictQuality && req.Quality != "" && !strings.EqualFold(req.Quality, "auto") {
-			return Result{}, fmt.Errorf("指定的清晰度 %s 不可用", req.Quality)
-		}
-		for _, v := range info.Variants {
-			if v.Error != "" {
-				return Result{}, fmt.Errorf("播放列表不可用: %s", v.Error)
-			}
-		}
-		return Result{}, fmt.Errorf("没有可用的清晰度")
 	}
 	label := variant.Label
 	if label == "" || label == "auto" {
@@ -164,15 +242,6 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 	}
 
 	playlistRequest := transport.Request{Referer: referer, Tries: 4, IdleTimeout: 20 * time.Second, Timeout: 2 * time.Minute}
-	variantRequest := playlistRequest
-	variantRequest.URL = variant.URL
-	pl, err := fetchPlaylist(ctx, client, variantRequest)
-	if err != nil {
-		return Result{}, fmt.Errorf("获取播放列表失败: %w", err)
-	}
-	if len(pl.Segments) == 0 {
-		return Result{}, fmt.Errorf("播放列表没有分片")
-	}
 	segments := pl.Segments
 	if req.Limit > 0 && req.Limit < len(segments) {
 		segments = segments[:req.Limit]
@@ -196,11 +265,14 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		return Result{}, err
 	}
 	defer parts.release(false)
+	unsealPartsDir(partsDir)
 	cacheDir := partsDir
+	initPath := ""
 	var initHash [sha1.Size]byte
 	if pl.Init != "" {
 		initHash = sha1.Sum([]byte(pl.Init))
 		cacheDir = filepath.Join(partsDir, fmt.Sprintf("map_%x", initHash))
+		initPath = filepath.Join(cacheDir, fmt.Sprintf("init_%x.mp4", initHash[:6]))
 	}
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -208,20 +280,46 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return Result{}, fmt.Errorf("创建分片目录失败: %w", err)
 	}
+	if req.OnLayoutReady != nil {
+		req.OnLayoutReady(&PartsLayout{
+			Label:    label,
+			Master:   master,
+			Referer:  referer,
+			Playlist: &pl,
+			Segments: segments,
+			PartsDir: partsDir,
+			CacheDir: cacheDir,
+			InitPath: initPath,
+		})
+	}
 
-	initPath := ""
 	if pl.Init != "" {
-		initPath = filepath.Join(cacheDir, fmt.Sprintf("init_%x.mp4", initHash[:6]))
 		if req.PartsKey == "" {
 			reuseLegacyParts(partsDir, initPath, segments)
 		}
 		if st, err := os.Lstat(initPath); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-			b, err := client.Get(ctx, pl.Init, playlistRequest)
-			if err != nil {
-				return Result{}, fmt.Errorf("下载 init 分片失败: %w", err)
+			var b []byte
+			var fromCache bool
+			if req.ReadCache != nil {
+				if raw, ok := req.ReadCache(pl.Init); ok && len(raw) > 0 {
+					b = raw
+					fromCache = true
+				}
 			}
-			if err := limiter(ctx, len(b)); err != nil {
-				return Result{}, err
+			if !fromCache {
+				if req.WaitPriority != nil {
+					if err := req.WaitPriority(ctx); err != nil {
+						return Result{}, err
+					}
+				}
+				var err error
+				b, err = client.Get(ctx, pl.Init, playlistRequest)
+				if err != nil {
+					return Result{}, fmt.Errorf("下载 init 分片失败: %w", err)
+				}
+				if err := limiter(ctx, len(b)); err != nil {
+					return Result{}, err
+				}
 			}
 			if len(b) == 0 {
 				return Result{}, fmt.Errorf("init 分片为空")
@@ -240,16 +338,21 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 	total := len(segments)
 	cleanupParts := func(removeParts bool) {
 		if removeParts {
+			st := partsDirStateFor(partsDir)
+			st.mu.Lock()
+			st.sealed = true
+			st.sealedAt = time.Now()
 			parts.cleanup(func() {
 				_ = os.RemoveAll(partsDir)
 				_ = os.Remove(partsRoot)
 			})
+			st.mu.Unlock()
 		}
 		parts.release(removeParts)
 	}
 	ff, hasFFmpeg := ffmpeg.Path()
 	finalMP4 := filepath.Join(root, baseName+".mp4")
-	progressive := isFMP4 && !ffmpeg.IsTranscode(req.Transcode)
+	progressive := isFMP4 && !ffmpeg.IsTranscode(req.Transcode) && req.OnStageReady != nil
 	dlCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var staging string
@@ -359,22 +462,69 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 	samples = []byteSample{{at: started}}
 	close(scanDone)
 
+	type keyCall struct {
+		done chan struct{}
+		key  []byte
+		err  error
+	}
 	var keyMu sync.Mutex
 	keys := map[string][]byte{}
+	keyCalls := map[string]*keyCall{}
 	getKey := func(uri string) ([]byte, error) {
 		keyMu.Lock()
 		if b, ok := keys[uri]; ok {
 			keyMu.Unlock()
 			return b, nil
 		}
+		if call, ok := keyCalls[uri]; ok {
+			keyMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					if dlCtx.Err() != nil {
+						return nil, dlCtx.Err()
+					}
+					return nil, call.err
+				}
+				return call.key, nil
+			case <-dlCtx.Done():
+				return nil, dlCtx.Err()
+			}
+		}
+		call := &keyCall{done: make(chan struct{})}
+		keyCalls[uri] = call
 		keyMu.Unlock()
-		b, err := client.Get(dlCtx, uri, playlistRequest)
+
+		var b []byte
+		var err error
+		if req.ReadCache != nil {
+			if raw, ok := req.ReadCache(uri); ok && len(raw) == 16 {
+				b = raw
+			}
+		}
+		if len(b) == 0 {
+			if req.WaitPriority != nil {
+				err = req.WaitPriority(dlCtx)
+			}
+			if err == nil {
+				b, err = client.Get(dlCtx, uri, playlistRequest)
+			}
+		}
+		if err == nil && len(b) != 16 {
+			err = apperr.New(apperr.CodeParse, fmt.Sprintf("AES key 长度异常: %d", len(b)))
+		}
+		call.key = b
+		call.err = err
+		keyMu.Lock()
+		if err == nil {
+			keys[uri] = b
+		}
+		delete(keyCalls, uri)
+		close(call.done)
+		keyMu.Unlock()
 		if err != nil {
 			return nil, err
 		}
-		keyMu.Lock()
-		keys[uri] = b
-		keyMu.Unlock()
 		return b, nil
 	}
 
@@ -413,22 +563,38 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
 			cachedSize = st.Size()
 		} else {
-			var attemptBytes atomic.Int64
-			opts := segmentRequest
-			opts.OnBytes = func(n int) {
-				attemptBytes.Add(int64(n))
-				inFlightBytes.Add(int64(n))
-				streamedBytes.Add(int64(n))
+			var b []byte
+			var fromSharedCache bool
+			if req.ReadCache != nil {
+				if raw, ok := req.ReadCache(seg.URL); ok && len(raw) > 0 {
+					b = raw
+					fromSharedCache = true
+				}
 			}
-			b, err := client.Get(dlCtx, seg.URL, opts)
-			inFlightBytes.Add(-attemptBytes.Swap(0))
-			if err != nil {
-				fetchFailed(i, err)
-				return
-			}
-			if err := limiter(dlCtx, len(b)); err != nil {
-				fail(err)
-				return
+			if !fromSharedCache {
+				if req.WaitPriority != nil {
+					if err := req.WaitPriority(dlCtx); err != nil {
+						return
+					}
+				}
+				var attemptBytes atomic.Int64
+				opts := segmentRequest
+				opts.OnBytes = func(n int) {
+					attemptBytes.Add(int64(n))
+					inFlightBytes.Add(int64(n))
+					streamedBytes.Add(int64(n))
+				}
+				var err error
+				b, err = client.Get(dlCtx, seg.URL, opts)
+				inFlightBytes.Add(-attemptBytes.Swap(0))
+				if err != nil {
+					fetchFailed(i, err)
+					return
+				}
+				if err := limiter(dlCtx, len(b)); err != nil {
+					fail(err)
+					return
+				}
 			}
 			if seg.Key != nil {
 				key, err := getKey(seg.Key.URI)
@@ -476,6 +642,10 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			if err := writePart(path, b); err != nil {
 				fail(err)
 				return
+			}
+			if fromSharedCache {
+				cachedSize = savedSize
+				savedSize = 0
 			}
 			consecutiveFails.Store(0)
 		}
@@ -624,16 +794,10 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			return Result{}, err
 		}
 	} else {
-		em.emit(Progress{Phase: "finalize", Message: "拼接分片"}, true)
 		ext := ".ts"
 		if isFMP4 {
 			ext = ".fmp4"
 		}
-		source, err := os.CreateTemp(root, "."+baseName+"-*"+ext)
-		if err != nil {
-			return Result{}, err
-		}
-		defer os.Remove(source.Name())
 		var ordered []string
 		if initPath != "" {
 			ordered = append(ordered, initPath)
@@ -643,37 +807,113 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 				ordered = append(ordered, pathOf(i))
 			}
 		}
-		if err := concatFiles(ctx, ordered, source); err != nil {
-			return Result{}, fmt.Errorf("拼接失败: %w", err)
-		}
 
 		transcode := ffmpeg.IsTranscode(req.Transcode)
 		needFFmpeg := hasFFmpeg && (transcode || !isFMP4 && req.Remux)
+		concatToTemp := func() (string, error) {
+			em.emit(Progress{Phase: "finalize", Message: "拼接分片"}, true)
+			srcFile, err := os.CreateTemp(root, "."+baseName+"-*"+ext)
+			if err != nil {
+				return "", err
+			}
+			if err := concatFiles(ctx, ordered, srcFile); err != nil {
+				_ = os.Remove(srcFile.Name())
+				return "", fmt.Errorf("拼接失败: %w", err)
+			}
+			return srcFile.Name(), nil
+		}
+
 		switch {
-		case needFFmpeg:
+		case needFFmpeg && !isFMP4:
+			// TS 分片直接流式喂给 ffmpeg pipe:0，免去落盘巨大临时 .ts 的整轮读写与磁盘空间峰值。
 			phase, msg := "finalize", "封装 MP4"
+			sem := remuxSem
 			if transcode {
 				phase, msg = "transcode", "转码中"
+				sem = transcodeSem
 			}
 			em.emit(Progress{Phase: phase, Message: msg}, true)
-			out, err = publish(finalMP4, func(out string) error {
-				return runFFmpeg(ctx, ff, source.Name(), out, req.Transcode)
-			})
+			select {
+			case sem <- struct{}{}:
+				out, err = publish(finalMP4, func(out string) error {
+					return runFFmpegParts(ctx, ff, ordered, out, req.Transcode)
+				})
+				<-sem
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return Result{}, ctx.Err()
 				}
 				em.emit(Progress{Phase: "finalize", Message: "ffmpeg 失败，保留 " + ext + ": " + err.Error()}, true)
-				if out, err = rename(source.Name(), filepath.Join(root, baseName+ext)); err != nil {
+				srcPath, cerr := concatToTemp()
+				if cerr != nil {
+					return Result{}, cerr
+				}
+				defer os.Remove(srcPath)
+				if out, err = rename(srcPath, filepath.Join(root, baseName+ext)); err != nil {
+					return Result{}, err
+				}
+			}
+		case needFFmpeg:
+			phase, msg := "finalize", "封装 MP4"
+			sem := remuxSem
+			if transcode {
+				phase, msg = "transcode", "转码中"
+				sem = transcodeSem
+			}
+			em.emit(Progress{Phase: phase, Message: msg}, true)
+			var srcPath string
+			var cerr error
+			select {
+			case sem <- struct{}{}:
+				srcPath, cerr = concatToTemp()
+				if cerr == nil {
+					em.emit(Progress{Phase: phase, Message: msg}, true)
+					out, err = publish(finalMP4, func(out string) error {
+						return runFFmpeg(ctx, ff, srcPath, out, req.Transcode)
+					})
+					if err == nil || ctx.Err() != nil {
+						_ = os.Remove(srcPath)
+						srcPath = ""
+					}
+				}
+				<-sem
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			}
+			if srcPath != "" {
+				defer os.Remove(srcPath)
+			}
+			if cerr != nil {
+				return Result{}, cerr
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				em.emit(Progress{Phase: "finalize", Message: "ffmpeg 失败，保留 " + ext + ": " + err.Error()}, true)
+				if out, err = rename(srcPath, filepath.Join(root, baseName+ext)); err != nil {
 					return Result{}, err
 				}
 			}
 		case isFMP4:
-			if out, err = rename(source.Name(), finalMP4); err != nil {
+			srcPath, cerr := concatToTemp()
+			if cerr != nil {
+				return Result{}, cerr
+			}
+			defer os.Remove(srcPath)
+			if out, err = rename(srcPath, finalMP4); err != nil {
 				return Result{}, fmt.Errorf("fMP4 重命名失败: %w", err)
 			}
 		default:
-			if out, err = rename(source.Name(), filepath.Join(root, baseName+ext)); err != nil {
+			srcPath, cerr := concatToTemp()
+			if cerr != nil {
+				return Result{}, cerr
+			}
+			defer os.Remove(srcPath)
+			if out, err = rename(srcPath, filepath.Join(root, baseName+ext)); err != nil {
 				return Result{}, err
 			}
 		}
@@ -810,14 +1050,84 @@ func runFFmpeg(ctx context.Context, ff, src, out, mode string) error {
 	}
 	args := ffmpeg.BuildArgs(staging, mode, false, src, false)
 	cmd := exec.CommandContext(ctx, ff, args...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
+	stderr := newTailBuffer(8 << 10)
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if len(msg) > 300 {
 			msg = msg[len(msg)-300:]
 		}
 		return fmt.Errorf("%v: %s", err, msg)
+	}
+	if st, err := os.Stat(staging); err != nil || st.Size() == 0 {
+		return fmt.Errorf("ffmpeg 没有产出文件")
+	}
+	return renameOutput(ctx, staging, out)
+}
+
+func runFFmpegParts(ctx context.Context, ff string, paths []string, out, mode string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(out), "."+filepath.Base(out)+"-*.tmp.mp4")
+	if err != nil {
+		return err
+	}
+	staging := f.Name()
+	defer os.Remove(staging)
+	if err := f.Close(); err != nil {
+		return err
+	}
+	args := ffmpeg.BuildArgs(staging, mode, true, "", false)
+	cmd := exec.CommandContext(ctx, ff, args...)
+	stderr := newTailBuffer(8 << 10)
+	cmd.Stderr = stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	feedErrCh := make(chan error, 1)
+	go func() {
+		bw := bufio.NewWriterSize(stdin, 2<<20)
+		buf := make([]byte, 1<<20)
+		var ferr error
+		for _, p := range paths {
+			if ctx.Err() != nil {
+				ferr = ctx.Err()
+				break
+			}
+			if _, err := copyPartBuf(bw, p, buf); err != nil {
+				ferr = err
+				break
+			}
+		}
+		if ferr == nil {
+			ferr = bw.Flush()
+		}
+		_ = stdin.Close()
+		feedErrCh <- ferr
+	}()
+	waitErr := cmd.Wait()
+	feedErr := <-feedErrCh
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 300 {
+			msg = msg[len(msg)-300:]
+		}
+		return fmt.Errorf("%v: %s", waitErr, msg)
+	}
+	if feedErr != nil {
+		return fmt.Errorf("输送分片到 ffmpeg 失败: %w", feedErr)
 	}
 	if st, err := os.Stat(staging); err != nil || st.Size() == 0 {
 		return fmt.Errorf("ffmpeg 没有产出文件")
@@ -984,13 +1294,18 @@ func pumpFMP4(ctx context.Context, f *os.File, initPath string, segments []hls.S
 
 func concatFiles(ctx context.Context, paths []string, f *os.File) error {
 	defer f.Close()
+	bw := bufio.NewWriterSize(f, 2<<20)
+	buf := make([]byte, 1<<20)
 	for _, p := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := copyPart(f, p); err != nil {
+		if _, err := copyPartBuf(bw, p, buf); err != nil {
 			return err
 		}
+	}
+	if err := bw.Flush(); err != nil {
+		return err
 	}
 	return f.Close()
 }
@@ -1002,6 +1317,15 @@ func copyPart(dst io.Writer, path string) (int64, error) {
 	}
 	defer src.Close()
 	return io.Copy(dst, src)
+}
+
+func copyPartBuf(dst io.Writer, path string, buf []byte) (int64, error) {
+	src, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer src.Close()
+	return io.CopyBuffer(dst, src, buf)
 }
 
 func reuseLegacyParts(partsDir, initPath string, segments []hls.Segment) {

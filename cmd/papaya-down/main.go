@@ -256,6 +256,7 @@ func serve(args []string, pauseOnWindows bool) {
 		TokenSet:   tokenValue != "",
 		Started:    time.Now(),
 	})
+	tasks.SetRunner(core.TaskRunner())
 
 	apiSrv := httpapi.New(httpapi.Options{
 		App:        core,

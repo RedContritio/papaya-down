@@ -89,12 +89,20 @@ type SiteOverride struct {
 	Priority int   `yaml:"priority,omitempty" json:"priority,omitempty"`
 }
 
-// Cache 是页面/封面/试看片缓存的策略。
+// DefaultHLSCacheMaxGB 是共享 HLS 播放分片缓存的默认最大容量（GB）。
+const (
+	DefaultHLSCacheMaxGB = 10
+	MaxHLSCacheMaxGB     = 200
+)
+
+// Cache 是页面/封面/试看片/HLS 分片缓存的策略。
 type Cache struct {
 	Dir             string `yaml:"dir" json:"dir"`
 	PageTTLMinutes  int    `yaml:"page_ttl_minutes" json:"page_ttl_minutes"`
 	CoverTTLMinutes int    `yaml:"cover_ttl_minutes" json:"cover_ttl_minutes"`
 	PreviewTTLDays  int    `yaml:"preview_ttl_days" json:"preview_ttl_days"`
+	HLSMaxGB        int    `yaml:"hls_max_gb" json:"hls_max_gb"`
+	HLSTTLDays      int    `yaml:"hls_ttl_days" json:"hls_ttl_days"`
 }
 
 // Diag 是客户端诊断日志配置。
@@ -146,12 +154,24 @@ type Backup struct {
 	MaxEntries int `yaml:"max_entries" json:"max_entries"`
 }
 
+// DefaultSearchPrefetchPages 是搜索翻页默认前后各预取的页数。
+const (
+	DefaultSearchPrefetchPages = 1
+	MaxSearchPrefetchPages     = 3
+)
+
+// Search 是搜索交互相关配置。
+type Search struct {
+	PrefetchPages int `yaml:"prefetch_pages" json:"prefetch_pages"`
+}
+
 // Config 是 config.yaml 的完整模型。
 type Config struct {
 	Version         int                     `yaml:"version" json:"version"`
 	Server          Server                  `yaml:"server" json:"server"`
 	Download        Download                `yaml:"download" json:"download"`
 	Media           Media                   `yaml:"media" json:"media"`
+	Search          Search                  `yaml:"search" json:"search"`
 	Resolve         ResolveConfig           `yaml:"resolve" json:"resolve"`
 	Groups          []Group                 `yaml:"groups" json:"groups"`
 	Sites           map[string]SiteOverride `yaml:"sites" json:"sites"`
@@ -191,6 +211,9 @@ func Default() *Config {
 			NFO:       true,
 			Transcode: "off",
 		},
+		Search: Search{
+			PrefetchPages: DefaultSearchPrefetchPages,
+		},
 		Resolve: ResolveConfig{
 			Streams: profile.DefaultStreamPolicy(),
 		},
@@ -200,7 +223,13 @@ func Default() *Config {
 		SelftestMinutes: 1440,
 		ResumeOnStart:   true,
 		Diag:            Diag{Enabled: true, MaxBytes: 4 << 20},
-		Cache:           Cache{PageTTLMinutes: 360, CoverTTLMinutes: 60, PreviewTTLDays: 30},
+		Cache: Cache{
+			PageTTLMinutes:  360,
+			CoverTTLMinutes: 60,
+			PreviewTTLDays:  30,
+			HLSMaxGB:        DefaultHLSCacheMaxGB,
+			HLSTTLDays:      3,
+		},
 		Backup:          Backup{MaxEntries: DefaultBackupMaxEntries},
 	}
 }
@@ -336,12 +365,15 @@ func (c *Config) Normalize() {
 	if !contains(Transcodes, c.Media.Transcode) {
 		c.Media.Transcode = "off"
 	}
+	c.Search.PrefetchPages = clamp(c.Search.PrefetchPages, 0, MaxSearchPrefetchPages)
 	c.Groups = normalizeGroups(c.Groups)
 	c.Sites = normalizeSiteOverrides(c.Sites)
 	c.Cache.Dir = strings.TrimSpace(c.Cache.Dir)
 	c.Cache.PageTTLMinutes = maxInt(c.Cache.PageTTLMinutes, 0)
 	c.Cache.CoverTTLMinutes = maxInt(c.Cache.CoverTTLMinutes, 0)
 	c.Cache.PreviewTTLDays = maxInt(c.Cache.PreviewTTLDays, 0)
+	c.Cache.HLSMaxGB = clamp(c.Cache.HLSMaxGB, 0, MaxHLSCacheMaxGB)
+	c.Cache.HLSTTLDays = maxInt(c.Cache.HLSTTLDays, 0)
 	defStreams := profile.DefaultStreamPolicy()
 	if c.Resolve.Streams.Match == nil {
 		c.Resolve.Streams.Match = defStreams.Match

@@ -120,6 +120,8 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	view.Channel = channelFromContext(r.Context())
+	view.HostScript = s.opts.HostScript != ""
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -407,7 +409,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTaskStream(w http.ResponseWriter, r *http.Request) {
-	path, status, err := s.app.TaskStreamPath(r.PathValue("id"))
+	outDir, path, status, err := s.app.TaskStreamInfo(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -421,19 +423,13 @@ func (s *Server) handleTaskStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apperr.New(app.CodeForbidden, "不支持的视频文件类型"))
 		return
 	}
-	serveRootFileRange(w, r, s.app.OutDirAbs(), path, ctype, nil)
+	serveRootFileRange(w, r, outDir, path, ctype, nil)
 }
 
 func (s *Server) handleTaskCover(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	path, err := s.app.TaskCoverPath(id)
+	outDir, path, status, err := s.app.TaskCoverInfo(r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
-		return
-	}
-	status, ok := s.taskStatus(id)
-	if !ok {
-		writeError(w, apperr.New(apperr.CodeNotFound, "任务不存在"))
 		return
 	}
 	if status != task.StatusDone {
@@ -445,13 +441,16 @@ func (s *Server) handleTaskCover(w http.ResponseWriter, r *http.Request) {
 		writeError(w, apperr.New(app.CodeForbidden, "不支持的图片文件类型"))
 		return
 	}
-	serveRootFileRange(w, r, s.app.OutDirAbs(), path, ctype, map[string]string{
+	serveRootFileRange(w, r, outDir, path, ctype, map[string]string{
 		"Cache-Control": "private, max-age=3600",
 	})
 }
 
 func (s *Server) handleTaskLivePlaylist(w http.ResponseWriter, r *http.Request) {
-	body, err := s.app.TaskLivePlaylist(r.PathValue("id"))
+	body, err := s.app.TaskLivePlaylist(r.Context(), r.PathValue("id"))
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	if err != nil {
 		writeError(w, err)
 		return
@@ -459,6 +458,35 @@ func (s *Server) handleTaskLivePlaylist(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(body)
+}
+
+func (s *Server) handleTaskLiveInit(w http.ResponseWriter, r *http.Request) {
+	stream, err := s.app.OpenTaskLiveInit(r.Context(), r.PathValue("id"))
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	serveHLSStream(w, r, stream)
+}
+
+func (s *Server) handleTaskLiveSegment(w http.ResponseWriter, r *http.Request) {
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if err != nil || index < 0 {
+		writeError(w, apperr.New(apperr.CodeInvalidInput, "无效的分片索引"))
+		return
+	}
+	stream, err := s.app.OpenTaskLiveSegment(r.Context(), r.PathValue("id"), index)
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	serveHLSStream(w, r, stream)
 }
 
 func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request) {
@@ -486,19 +514,35 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	serveHLSStream(w, r, stream)
+}
+
+func serveHLSStream(w http.ResponseWriter, r *http.Request, stream *app.HLSStream) {
 	defer stream.Close()
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 	w.Header().Set("Content-Type", stream.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "no-store")
-	for _, key := range []string{"Content-Range", "Accept-Ranges", "Content-Length"} {
-		if value := stream.Upstream.Header.Get(key); value != "" {
-			w.Header().Set(key, value)
-		}
+	if stream.File != nil {
+		http.ServeContent(w, r, filepath.Base(stream.File.Name()), stream.ModTime, stream.File)
+		return
 	}
-	w.WriteHeader(stream.Upstream.StatusCode)
-	_, _ = io.Copy(w, stream.Reader)
+	status := http.StatusOK
+	if stream.Upstream != nil {
+		status = stream.Upstream.StatusCode
+		for _, key := range []string{"Content-Range", "Accept-Ranges", "Content-Length"} {
+			if value := stream.Upstream.Header.Get(key); value != "" {
+				w.Header().Set(key, value)
+			}
+		}
+	} else if stream.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(stream.ContentLength, 10))
+	}
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, stream.Reader)
+	}
 }
 
 // ---------------- cover / preview / hwtest / selftest ----------------
@@ -685,15 +729,6 @@ func (s *Server) handlePathReveal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "path": target})
-}
-
-func (s *Server) taskStatus(id string) (task.Status, bool) {
-	for _, tk := range s.app.TasksList().Tasks {
-		if tk.ID == id {
-			return tk.Status, true
-		}
-	}
-	return "", false
 }
 
 func videoContentType(name string) (string, bool) {
@@ -903,6 +938,22 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRetryFailedTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.RetryFailedTasks()})
+}
+
+func (s *Server) handlePauseAllTasks(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.PauseAllTasks()})
+}
+
+func (s *Server) handleResumeAllTasks(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]int{"count": s.app.ResumeAllTasks()})
+}
+
+func (s *Server) handleRecordTaskPlay(w http.ResponseWriter, r *http.Request) {
+	if err := s.app.RecordTaskPlay(r.PathValue("id")); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleClearDoneTasks(w http.ResponseWriter, _ *http.Request) {

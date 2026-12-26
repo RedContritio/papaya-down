@@ -1,5 +1,15 @@
 import { url } from '../api.js'
 import { t } from '../i18n/index.js'
+export {
+  canonicalUrl,
+  favoriteLookupKey,
+  findFavorite,
+  findTaskForMedia,
+  isFavoritePendingState,
+  isFavoriteState,
+  mediaIdentityKey,
+  mediaSlugKey,
+} from './mediaMatch.js'
 
 export function formatGroupName(group) {
   if (typeof group === 'string') return group
@@ -53,10 +63,6 @@ export function uniqueVariants(variants) {
     }
   }
   return variants.filter(variant => bestByLabel.get(variant.label.toLowerCase()) === variant)
-}
-
-export function canonicalUrl(value) {
-  return (value || '').trim().split('#', 1)[0]
 }
 
 const HOUR_MS = 3600_000
@@ -133,41 +139,4 @@ export function taskTimeGroup(isoTime, nowMs = Date.now()) {
     }
   }
   return { key: `y:${y}`, label: t('time.year', { y }) }
-}
-
-const taskPriority = ['running', 'queued', 'done', 'paused', 'error']
-
-export function findTaskForMedia(tasks, mediaOrHit, opts = {}) {
-  if (!mediaOrHit || !Array.isArray(tasks)) return undefined
-  const mediaUrl = canonicalUrl(mediaOrHit.url)
-  const { provider, slug } = mediaOrHit
-  const wantQuality = opts.quality || ''
-  const wantStreamKey = opts.streamKey || ''
-  const latestFirst = Boolean(opts.latestFirst)
-  let best
-  let bestMatch = 0
-  let bestBucket = Infinity
-  let bestCreated = -Infinity
-  for (const task of tasks) {
-    if (wantQuality && task.quality && task.quality !== wantQuality) continue
-    if (wantStreamKey && task.stream_key && task.stream_key !== wantStreamKey) continue
-    let match = 0
-    if (mediaUrl && canonicalUrl(task.url) === mediaUrl) {
-      match = 2
-    } else if (provider && provider !== 'direct' && provider === task.provider && slug && slug === task.slug) {
-      match = 1
-    }
-    if (!match || match < bestMatch) continue
-    const priority = taskPriority.indexOf(task.status)
-    const rank = priority === -1 ? Infinity : priority
-    // 详情底栏（latestFirst）优先展示进行中任务，其余按最新尝试时间排序，避免旧完成遮挡最新失败重试。
-    const bucket = latestFirst ? (rank <= 1 ? rank : 2) : rank
-    const created = Date.parse(task.created) || 0
-    if (match === bestMatch && (bucket > bestBucket || (bucket === bestBucket && created <= bestCreated))) continue
-    best = task
-    bestMatch = match
-    bestBucket = bucket
-    bestCreated = created
-  }
-  return best
 }

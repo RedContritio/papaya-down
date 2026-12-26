@@ -29,6 +29,7 @@ import (
 const cookieName = "papaya_down_token"
 
 type channelCtxKey struct{}
+type baseStrippedCtxKey struct{}
 
 // ChannelGateway 表示通过反向代理或宿主网关 Unix socket 接入。
 // ChannelDirect 表示通过独立 TCP 端口直连接入。
@@ -121,7 +122,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requireAuth bool)
 			http.Redirect(w, r, target, http.StatusMovedPermanently)
 			return
 		case strings.HasPrefix(r.URL.Path, s.base+"/"):
-			clone := r.Clone(r.Context())
+			clone := r.Clone(context.WithValue(r.Context(), baseStrippedCtxKey{}, true))
 			u := *r.URL
 			u.Path = strings.TrimPrefix(r.URL.Path, s.base)
 			clone.URL = &u
@@ -169,25 +170,6 @@ func checkCSRF(r *http.Request) error {
 	if isSafeMethod(r.Method) || !strings.HasPrefix(r.URL.Path, "/api/") {
 		return nil
 	}
-	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
-		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-	}
-	if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
-		if strings.EqualFold(rawOrigin, "null") {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-		originURL, err := url.Parse(rawOrigin)
-		if err != nil || originURL.Host == "" || originURL.User != nil ||
-			originURL.Path != "" || originURL.RawQuery != "" || originURL.Fragment != "" ||
-			(originURL.Scheme != "http" && originURL.Scheme != "https") {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-		if !sameOriginHost(originURL, r.Host) {
-			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
-		}
-	}
 	if rawCT := strings.TrimSpace(r.Header.Get("Content-Type")); rawCT != "" {
 		mediaType, _, err := mime.ParseMediaType(rawCT)
 		if err != nil {
@@ -206,10 +188,38 @@ func checkCSRF(r *http.Request) error {
 			return apperr.New(app.CodeForbidden, "不支持的请求内容类型")
 		}
 	}
+
+	var originURL *url.URL
+	if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+		if strings.EqualFold(rawOrigin, "null") {
+			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+		}
+		u, err := url.Parse(rawOrigin)
+		if err != nil || u.Host == "" || u.User != nil ||
+			u.Path != "" || u.RawQuery != "" || u.Fragment != "" ||
+			(u.Scheme != "http" && u.Scheme != "https") {
+			return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+		}
+		originURL = u
+	}
+
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		// 遵循 Fetch Metadata / Go net/http.CrossOriginProtection 语义：
+		// Sec-Fetch-Site 由浏览器在发往反代前生成且网页不可伪造，same-origin / none
+		// 即可确认同源，避免反代剥离端口（如 nginx proxy_set_header Host $host）或改写 Host 误拒。
+		if strings.EqualFold(sfs, "same-origin") || strings.EqualFold(sfs, "none") {
+			return nil
+		}
+		return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+	}
+
+	if originURL != nil && !sameOriginHost(originURL, r.Host, channelFromContext(r.Context()) == ChannelGateway) {
+		return apperr.New(app.CodeForbidden, "拒绝跨站请求")
+	}
 	return nil
 }
 
-func sameOriginHost(originURL *url.URL, reqHost string) bool {
+func sameOriginHost(originURL *url.URL, reqHost string, allowPortlessReqHost bool) bool {
 	oh, op, ok := canonicalHostPort(originURL.Host, originURL.Scheme)
 	if !ok {
 		return false
@@ -218,7 +228,13 @@ func sameOriginHost(originURL *url.URL, reqHost string) bool {
 	if !ok {
 		return false
 	}
-	return oh == rh && op == rp
+	if oh != rh {
+		return false
+	}
+	if op == rp {
+		return true
+	}
+	return allowPortlessReqHost && rp == ""
 }
 
 func canonicalHostPort(raw, scheme string) (string, string, bool) {
@@ -337,6 +353,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/tasks", s.handleTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks", s.handleCreateTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/retry-failed", s.handleRetryFailedTasks)
+	s.mux.HandleFunc("POST /api/v1/tasks/pause-all", s.handlePauseAllTasks)
+	s.mux.HandleFunc("POST /api/v1/tasks/resume-all", s.handleResumeAllTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/clear-done", s.handleClearDoneTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/rebuild", s.handleRebuildTasks)
 	s.mux.HandleFunc("POST /api/v1/tasks/batch", s.handleBatchTaskAction)
@@ -344,10 +362,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/cancel", s.handleCancelTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/retry", s.handleRetryTask)
 	s.mux.HandleFunc("POST /api/v1/tasks/{id}/prioritize", s.handlePrioritizeTask)
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/play", s.handleRecordTaskPlay)
 	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}", s.handleDeleteTask)
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/stream", s.handleTaskStream)
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/cover", s.handleTaskCover)
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/live.m3u8", s.handleTaskLivePlaylist)
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/live-init", s.handleTaskLiveInit)
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/live-seg/{index}", s.handleTaskLiveSegment)
 	s.mux.HandleFunc("GET /api/v1/hls/playlist", s.handleHLSPlaylist)
 	s.mux.HandleFunc("GET /api/v1/hls/segment", s.handleHLSSegment)
 	s.mux.HandleFunc("GET /api/v1/cover", s.handleCover)
@@ -387,8 +408,21 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, s.opts.Web, name)
 		return
 	}
-	// SPA 兜底：只有"像页面"的请求回 index.html。
+	// SPA 兜底：只有"像页面"的请求回 index.html；带尾斜杠的子路径（如 /tasks/）先规范化去掉尾斜杠，
+	// 避免 index.html 内的相对资源路径（./assets/...）解析到子目录下。
 	if path.Ext(name) == "" {
+		if r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/") {
+			prefix := ""
+			if stripped, _ := r.Context().Value(baseStrippedCtxKey{}).(bool); stripped {
+				prefix = s.base
+			}
+			target := prefix + strings.TrimRight(r.URL.Path, "/")
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+			return
+		}
 		if st, err := fs.Stat(s.opts.Web, "index.html"); err == nil && !st.IsDir() {
 			http.ServeFileFS(w, r, s.opts.Web, "index.html")
 			return
