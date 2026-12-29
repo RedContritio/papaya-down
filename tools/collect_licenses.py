@@ -39,6 +39,9 @@ def collect_go_stdlib() -> tuple[str, list[tuple[str, str]]]:
     goroot = Path(subprocess.check_output(["go", "env", "GOROOT"], text=True).strip())
     goversion = subprocess.check_output(["go", "env", "GOVERSION"], text=True).strip()
     files = find_legal_files(goroot)
+    if not any(f.name.lower().startswith("license") for f in files) and goroot.name == "libexec":
+        seen = {f.name.lower() for f in files}
+        files.extend(f for f in find_legal_files(goroot.parent) if f.name.lower() not in seen)
     if not any(f.name.lower().startswith("license") for f in files):
         raise RuntimeError(f"Go LICENSE not found under GOROOT={goroot}")
     return goversion, [(f.name, read_text(f)) for f in files]
