@@ -78,7 +78,7 @@ backup:
 | `server` | `socket` / `base_path` | `string` | `""` | Unix socket 路径与反向代理路径前缀（自动去除末尾 `/`）。 |
 | `server` | `token` | `string` | `""` | 固定 TCP 通道访问口令；导出配置备份时自动剔除。 |
 | `download` | `outdir` | `string` | `"downloads"` | 下载根目录；支持 `~/` 展开。 |
-| `download` | `jobs` | `int` | `16` | 单任务分片下载并发数，收敛到 `1..64`。 |
+| `download` | `jobs` | `int` | `16` | 全局分片下载总并发线程数，收敛到 `1..64`（多任务公平共享，修改设置后实时生效）。 |
 | `download` | `max_tasks` | `int` | `2` | 最大同时下载任务数，收敛到 `1..8`（进入封装/转码/元数据阶段后立即释放名额给下一项）。 |
 | `download` | `quality` | `string` | `"1080p"` | 枚举：`2160p` \| `1080p` \| `720p` \| `480p` \| `360p` \| `auto`。 |
 | `download` | `speed_limit_kb` | `float64` | `0` | 全局下载限速（KB/s，1 KB = 1024 B，支持小数；`<=0` 表示不限速）。 |

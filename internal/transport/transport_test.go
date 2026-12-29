@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -455,4 +456,280 @@ func TestGetReportsBytesBeforeBodyCompletes(t *testing.T) {
 	if err != nil || string(body) != first+last || received != len(first+last) {
 		t.Fatalf("Get = %q, %v; reported %d bytes", body, err, received)
 	}
+}
+
+func TestGetStreamingRateLimiterPausesIdleTimeout(t *testing.T) {
+	firstLimited := make(chan struct{})
+	var firstOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "chunk-0-")
+		w.(http.Flusher).Flush()
+		select {
+		case <-firstLimited:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "chunk-1-")
+		w.(http.Flusher).Flush()
+		time.Sleep(15 * time.Millisecond)
+		_, _ = io.WriteString(w, "chunk-2")
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	c, err := New(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var limiterCalls atomic.Int32
+	body, err := c.Get(context.Background(), srv.URL, Request{
+		Tries:       1,
+		IdleTimeout: 60 * time.Millisecond,
+		Timeout:     5 * time.Second,
+		RateLimiter: func(ctx context.Context, n int) error {
+			limiterCalls.Add(1)
+			firstOnce.Do(func() { close(firstLimited) })
+			// Intentionally exceed IdleTimeout while holding for tokens; must NOT trigger IdleTimeout.
+			return sleepCtx(ctx, 100*time.Millisecond)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Get failed under slow streaming rate limiter: %v", err)
+	}
+	if string(body) != "chunk-0-chunk-1-chunk-2" {
+		t.Fatalf("body = %q", string(body))
+	}
+	if limiterCalls.Load() < 2 {
+		t.Fatalf("limiterCalls = %d, want >= 2 streaming calls", limiterCalls.Load())
+	}
+}
+
+func TestIdleGuardNoSpuriousCancelDuringPause(t *testing.T) {
+	var expired atomic.Bool
+	g := newIdleGuard(20*time.Millisecond, func() { expired.Store(true) })
+	defer g.stop()
+
+	g.mu.Lock()
+	staleGen := g.gen
+	g.mu.Unlock()
+
+	g.pause()
+	// Simulate an already-scheduled timer callback firing while paused.
+	g.fire(staleGen)
+	if expired.Load() {
+		t.Fatal("stale timer callback fired while idleGuard was paused")
+	}
+	time.Sleep(35 * time.Millisecond)
+	if expired.Load() {
+		t.Fatal("idleGuard fired while paused")
+	}
+	g.resume()
+	g.fire(staleGen)
+	if expired.Load() {
+		t.Fatal("stale generation callback fired after resume")
+	}
+	g.stop()
+}
+
+func TestGetRetryForbiddenExhaustedReturnsBlocked(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	c, err := New(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Get(context.Background(), srv.URL, Request{
+		Tries:          2,
+		BlockedTries:   0,
+		RetryForbidden: true,
+	})
+	if apperr.CodeOf(err) != apperr.CodeBlocked || requests.Load() != 2 {
+		t.Fatalf("err = %v (%s), requests = %d; want CodeBlocked after 2 tries", err, apperr.CodeOf(err), requests.Load())
+	}
+}
+
+func TestSetProxyConcurrentWithResetDownloadPool(t *testing.T) {
+	c, err := New(2 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.dlResetInterval = time.Millisecond
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			proxies := []string{"", "http://127.0.0.1:7890", "socks5://127.0.0.1:1080"}
+			for j := range 10 {
+				if err := c.SetProxy(proxies[(id+j)%len(proxies)]); err != nil {
+					t.Errorf("SetProxy: %v", err)
+				}
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				c.ResetDownloadPool(false)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := c.SetProxy(""); err != nil {
+		t.Fatal(err)
+	}
+	c.dlResetMu.Lock()
+	streak := c.dlTimeoutStreak
+	c.dlResetMu.Unlock()
+	if streak != 0 {
+		t.Fatalf("dlTimeoutStreak after SetProxy = %d, want 0", streak)
+	}
+}
+
+func TestGetStreamingRateLimiterRespectsCancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "payload")
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	c, err := New(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = c.Get(ctx, srv.URL, Request{
+		Tries:       1,
+		IdleTimeout: 500 * time.Millisecond,
+		Timeout:     5 * time.Second,
+		RateLimiter: func(rctx context.Context, n int) error {
+			<-rctx.Done()
+			return rctx.Err()
+		},
+	})
+	if apperr.CodeOf(err) != apperr.CodeCanceled {
+		t.Fatalf("err = %v (%s), want canceled", err, apperr.CodeOf(err))
+	}
+}
+
+func TestGetRetryForbidden(t *testing.T) {
+	t.Run("retries 403 and succeeds when RetryForbidden enabled", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) <= 2 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			_, _ = io.WriteString(w, "ok-after-403")
+		}))
+		defer srv.Close()
+
+		c, err := New(10 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := c.Get(context.Background(), srv.URL, Request{
+			Tries:          4,
+			BlockedTries:   3,
+			RetryForbidden: true,
+		})
+		if err != nil || string(body) != "ok-after-403" || requests.Load() != 3 {
+			t.Fatalf("Get = %q, %v after %d requests", body, err, requests.Load())
+		}
+	})
+
+	t.Run("stops at BlockedTries with CodeBlocked on persistent 403", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		c, err := New(10 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.Get(context.Background(), srv.URL, Request{
+			Tries:          5,
+			BlockedTries:   2,
+			RetryForbidden: true,
+		})
+		if apperr.CodeOf(err) != apperr.CodeBlocked || requests.Load() != 2 {
+			t.Fatalf("err = %v (%s), requests = %d; want CodeBlocked after 2", err, apperr.CodeOf(err), requests.Load())
+		}
+	})
+}
+
+func TestDownloadPoolIsolationAndTimeoutReset(t *testing.T) {
+	t.Run("does not reuse cookies across download pool requests", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if cookie := r.Header.Get("Cookie"); cookie != "" {
+				t.Errorf("download pool leaked Cookie = %q", cookie)
+			}
+			http.SetCookie(w, &http.Cookie{Name: "__cf_bm", Value: "bot", Path: "/"})
+			_, _ = io.WriteString(w, "seg")
+		}))
+		defer srv.Close()
+
+		c, err := New(2 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			body, err := c.Get(context.Background(), srv.URL, Request{Tries: 1, DownloadPool: true})
+			if err != nil || string(body) != "seg" {
+				t.Fatalf("Get = %q, %v", body, err)
+			}
+		}
+	})
+
+	t.Run("rotates download pool after consecutive idle timeouts with debounce", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		c, err := New(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.dlResetThreshold = 2
+		c.dlResetInterval = 200 * time.Millisecond
+
+		origDL := c.downloadBrowser
+		_, err = c.Get(context.Background(), srv.URL, Request{
+			Tries:        3,
+			IdleTimeout:  40 * time.Millisecond,
+			Timeout:      5 * time.Second,
+			DownloadPool: true,
+		})
+		if apperr.CodeOf(err) != CodeTimeout {
+			t.Fatalf("err = %v, want CodeTimeout", err)
+		}
+		if c.dlResetCount.Load() != 1 {
+			t.Fatalf("dlResetCount = %d, want 1 (debounced)", c.dlResetCount.Load())
+		}
+		c.mu.RLock()
+		newDL := c.downloadBrowser
+		c.mu.RUnlock()
+		if newDL == origDL {
+			t.Fatal("expected downloadBrowser to be rotated after consecutive idle timeouts")
+		}
+
+		// Triggering more timeouts immediately within dlResetInterval must be debounced.
+		c.dlResetInterval = 10 * time.Second
+		c.dlResetThreshold = 1
+		c.recordDownloadOutcome(true)
+		c.recordDownloadOutcome(true)
+		if c.dlResetCount.Load() != 1 {
+			t.Fatalf("dlResetCount after debounced timeouts = %d, want 1", c.dlResetCount.Load())
+		}
+	})
 }

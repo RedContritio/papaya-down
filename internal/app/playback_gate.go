@@ -100,6 +100,22 @@ func (g *playbackGate) signalIdleLocked() {
 	}
 }
 
+// Active 非阻塞返回当前是否处于在线播放高优先级窗口（含宽限期）。
+func (g *playbackGate) Active() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	ch := g.idleCh
+	g.mu.Unlock()
+	select {
+	case <-ch:
+		return false
+	default:
+		return true
+	}
+}
+
 // Wait 在播放活跃期间阻塞后台下载请求，直到播放空闲或 ctx 取消。
 func (g *playbackGate) Wait(ctx context.Context) error {
 	if g == nil {

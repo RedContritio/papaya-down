@@ -647,6 +647,9 @@ func (a *App) RestoreBackupBytes(ctx context.Context, data []byte) (RestoreBacku
 		if a.opts.Client != nil {
 			a.opts.Client.SetRateLimit(nextCfg.Download.SpeedLimitBytesPerSec())
 		}
+		if a.dlScheduler != nil {
+			a.dlScheduler.SetLimit(nextCfg.Download.Jobs)
+		}
 		if a.hlsCache != nil {
 			a.hlsCache.SetMaxBytes(int64(nextCfg.Cache.HLSMaxGB) << 30)
 		}
@@ -659,6 +662,9 @@ func (a *App) RestoreBackupBytes(ctx context.Context, data []byte) (RestoreBacku
 			if a.opts.Client != nil {
 				_ = a.opts.Client.SetProxy(prevProxy)
 				a.opts.Client.SetRateLimit(prevCfg.Download.SpeedLimitBytesPerSec())
+			}
+			if a.dlScheduler != nil {
+				a.dlScheduler.SetLimit(prevCfg.Download.Jobs)
 			}
 			if a.opts.Tasks != nil {
 				a.opts.Tasks.SetMinFreeGB(prevCfg.Download.MinFreeGB)

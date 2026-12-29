@@ -39,12 +39,14 @@ type Client interface {
 
 // Request 是单次下载的参数。
 type Request struct {
-	PartsKey     string
-	OutputKey    string
-	TargetOut    string
-	Limiter      *transport.RateLimiter
-	WaitPriority func(ctx context.Context) error
-	ReadCache     func(segURL string) ([]byte, bool)
+	PartsKey      string
+	OutputKey     string
+	TargetOut     string
+	Limiter          *transport.RateLimiter
+	Scheduler        *Scheduler
+	WaitPriority     func(ctx context.Context) error
+	IsPriorityActive func() bool
+	ReadCache        func(segURL string) ([]byte, bool)
 	OnLayoutReady func(*PartsLayout)
 	OnStageReady  func(string)
 	OnFinalized   func(string)
@@ -53,12 +55,12 @@ type Request struct {
 	Quality       string
 	StrictQuality bool
 	Jobs          int
-	Limit        int
-	Remux        bool
-	Metadata     bool
-	NFO          bool
-	Transcode    string
-	KeepParts    bool
+	Limit         int
+	Remux         bool
+	Metadata      bool
+	NFO           bool
+	Transcode     string
+	KeepParts     bool
 }
 
 var (
@@ -241,7 +243,14 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		label = "auto"
 	}
 
-	playlistRequest := transport.Request{Referer: referer, Tries: 4, IdleTimeout: 20 * time.Second, Timeout: 2 * time.Minute}
+	playlistRequest := transport.Request{
+		Referer:        referer,
+		Tries:          4,
+		BlockedTries:   3,
+		RetryForbidden: true,
+		IdleTimeout:    20 * time.Second,
+		Timeout:        2 * time.Minute,
+	}
 	segments := pl.Segments
 	if req.Limit > 0 && req.Limit < len(segments) {
 		segments = segments[:req.Limit]
@@ -293,6 +302,20 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		})
 	}
 
+	sched := req.Scheduler
+	sharedSched := sched != nil
+	if sched == nil {
+		sched = NewScheduler(req.Jobs)
+		defer sched.Close()
+	}
+	taskKey := req.OutputKey
+	if taskKey == "" {
+		taskKey = req.PartsKey
+	}
+	if taskKey == "" {
+		taskKey = partsDir
+	}
+
 	if pl.Init != "" {
 		if req.PartsKey == "" {
 			reuseLegacyParts(partsDir, initPath, segments)
@@ -306,27 +329,67 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 					fromCache = true
 				}
 			}
+			var initSlot *Slot
 			if !fromCache {
-				if req.WaitPriority != nil {
-					if err := req.WaitPriority(ctx); err != nil {
+				initHost := urltool.HostOf(pl.Init)
+				for {
+					if req.WaitPriority != nil {
+						if err := req.WaitPriority(ctx); err != nil {
+							return Result{}, err
+						}
+					}
+					sl, err := sched.Acquire(ctx, taskKey, initHost, 0, func() {
+						if ctx.Err() == nil {
+							em.emit(Progress{Phase: "download", Message: "源站限流，重试中"}, true)
+						}
+					})
+					if err != nil {
+						return Result{}, err
+					}
+					if req.WaitPriority != nil && req.IsPriorityActive != nil && req.IsPriorityActive() {
+						sl.Release(OutcomeNeutral)
+						continue
+					}
+					initSlot = sl
+					break
+				}
+				var streamLimited atomic.Bool
+				initReq := playlistRequest
+				initReq.DownloadPool = true
+				initReq.RateLimiter = func(rctx context.Context, n int) error {
+					streamLimited.Store(true)
+					return limiter(rctx, n)
+				}
+				var err error
+				b, err = client.Get(ctx, pl.Init, initReq)
+				if err != nil {
+					if ctx.Err() != nil {
+						initSlot.Release(OutcomeNeutral)
+						return Result{}, ctx.Err()
+					}
+					if isThrottleErr(err) {
+						initSlot.Release(OutcomeThrottle)
+					} else {
+						initSlot.Release(OutcomeNeutral)
+					}
+					return Result{}, fmt.Errorf("下载 init 分片失败: %w", err)
+				}
+				if !streamLimited.Load() {
+					if err := limiter(ctx, len(b)); err != nil {
+						initSlot.Release(OutcomeNeutral)
 						return Result{}, err
 					}
 				}
-				var err error
-				b, err = client.Get(ctx, pl.Init, playlistRequest)
-				if err != nil {
-					return Result{}, fmt.Errorf("下载 init 分片失败: %w", err)
-				}
-				if err := limiter(ctx, len(b)); err != nil {
-					return Result{}, err
-				}
 			}
 			if len(b) == 0 {
+				initSlot.Release(OutcomeNeutral)
 				return Result{}, fmt.Errorf("init 分片为空")
 			}
 			if err := writePart(initPath, b); err != nil {
+				initSlot.Release(OutcomeNeutral)
 				return Result{}, err
 			}
+			initSlot.Release(OutcomeOK)
 		}
 	}
 	isFMP4 := pl.Init != ""
@@ -462,19 +525,64 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 	samples = []byteSample{{at: started}}
 	close(scanDone)
 
+	var firstErr error
+	var setError sync.Once
+	fail := func(err error) {
+		setError.Do(func() { firstErr = err })
+		cancel()
+	}
+
+	emitCooldown := func() {
+		if dlCtx.Err() != nil {
+			return
+		}
+		state.mu.Lock()
+		progress := downloadProgress(time.Now(), streamedBytes.Load())
+		progress.Message = "源站限流，重试中"
+		em.emit(progress, true)
+		state.mu.Unlock()
+	}
+	acquireWithPriority := func(host string, localCap int) (*Slot, error) {
+		for {
+			if req.WaitPriority != nil {
+				if err := req.WaitPriority(dlCtx); err != nil {
+					fail(err)
+					return nil, err
+				}
+			}
+			slot, err := sched.Acquire(dlCtx, taskKey, host, localCap, emitCooldown)
+			if err != nil {
+				fail(err)
+				return nil, err
+			}
+			if req.WaitPriority != nil && req.IsPriorityActive != nil && req.IsPriorityActive() {
+				slot.Release(OutcomeNeutral)
+				continue
+			}
+			return slot, nil
+		}
+	}
+
 	type keyCall struct {
-		done chan struct{}
-		key  []byte
-		err  error
+		done      chan struct{}
+		key       []byte
+		waveEpoch uint64
+		err       error
 	}
 	var keyMu sync.Mutex
 	keys := map[string][]byte{}
 	keyCalls := map[string]*keyCall{}
-	getKey := func(uri string) ([]byte, error) {
+	hasCachedKey := func(uri string) bool {
+		keyMu.Lock()
+		_, ok := keys[uri]
+		keyMu.Unlock()
+		return ok
+	}
+	getKey := func(uri string) ([]byte, uint64, error) {
 		keyMu.Lock()
 		if b, ok := keys[uri]; ok {
 			keyMu.Unlock()
-			return b, nil
+			return b, 0, nil
 		}
 		if call, ok := keyCalls[uri]; ok {
 			keyMu.Unlock()
@@ -482,13 +590,13 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			case <-call.done:
 				if call.err != nil {
 					if dlCtx.Err() != nil {
-						return nil, dlCtx.Err()
+						return nil, 0, dlCtx.Err()
 					}
-					return nil, call.err
+					return nil, call.waveEpoch, call.err
 				}
-				return call.key, nil
+				return call.key, 0, nil
 			case <-dlCtx.Done():
-				return nil, dlCtx.Err()
+				return nil, 0, dlCtx.Err()
 			}
 		}
 		call := &keyCall{done: make(chan struct{})}
@@ -496,6 +604,7 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		keyMu.Unlock()
 
 		var b []byte
+		var waveEpoch uint64
 		var err error
 		if req.ReadCache != nil {
 			if raw, ok := req.ReadCache(uri); ok && len(raw) == 16 {
@@ -503,17 +612,26 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			}
 		}
 		if len(b) == 0 {
-			if req.WaitPriority != nil {
-				err = req.WaitPriority(dlCtx)
-			}
+			var keySlot *Slot
+			keySlot, err = acquireWithPriority(urltool.HostOf(uri), 0)
 			if err == nil {
 				b, err = client.Get(dlCtx, uri, playlistRequest)
+				if err != nil {
+					if dlCtx.Err() == nil && isThrottleErr(err) {
+						waveEpoch = keySlot.Release(OutcomeThrottle)
+					} else {
+						keySlot.Release(OutcomeNeutral)
+					}
+				} else {
+					keySlot.Release(OutcomeOK)
+				}
 			}
 		}
 		if err == nil && len(b) != 16 {
 			err = apperr.New(apperr.CodeParse, fmt.Sprintf("AES key 长度异常: %d", len(b)))
 		}
 		call.key = b
+		call.waveEpoch = waveEpoch
 		call.err = err
 		keyMu.Lock()
 		if err == nil {
@@ -523,23 +641,24 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		close(call.done)
 		keyMu.Unlock()
 		if err != nil {
-			return nil, err
+			return nil, waveEpoch, err
 		}
-		return b, nil
+		return b, 0, nil
 	}
 
-	var firstErr error
-	var setError sync.Once
-	fail := func(err error) {
-		setError.Do(func() { firstErr = err })
-		cancel()
-	}
 	var consecutiveFails atomic.Int64
 	var failureMu sync.Mutex
 	var lastFailure error
+	seenThrottleEpochs := make(map[uint64]struct{})
+	var throttleWaves int
+	const maxThrottleWaves = 4
 	failed := make([]bool, total)
-	breakerThreshold := int64(max(16, req.Jobs*2))
-	fetchFailed := func(i int, err error) {
+	breakerBase := req.Jobs
+	if sharedSched {
+		breakerBase = sched.Limit()
+	}
+	breakerThreshold := int64(max(16, breakerBase*2))
+	fetchFailed := func(i int, err error, throttled bool, waveEpoch uint64) {
 		if dlCtx.Err() != nil {
 			return
 		}
@@ -550,105 +669,178 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		failed[i] = true
 		failureMu.Lock()
 		lastFailure = err
-		if consecutiveFails.Add(1) >= breakerThreshold {
+		if throttled {
+			counted := waveEpoch == 0
+			if !counted {
+				if _, seen := seenThrottleEpochs[waveEpoch]; !seen {
+					seenThrottleEpochs[waveEpoch] = struct{}{}
+					counted = true
+				}
+			}
+			if counted {
+				throttleWaves++
+				if throttleWaves >= maxThrottleWaves {
+					fail(err)
+				}
+			}
+		} else if consecutiveFails.Add(1) >= breakerThreshold {
 			fail(err)
 		}
 		failureMu.Unlock()
 	}
-	segmentRequest := transport.Request{Referer: referer, Tries: 5, IdleTimeout: 20 * time.Second, Timeout: 10 * time.Minute}
-	downloadSegment := func(i int) {
+	resetFailureStreaks := func() {
+		consecutiveFails.Store(0)
+		failureMu.Lock()
+		throttleWaves = 0
+		failureMu.Unlock()
+	}
+
+	completeLocalPart := func(i int, cachedSize int64) {
+		failed[i] = false
+		if progressive {
+			close(ready[i])
+		}
+		state.mu.Lock()
+		state.done++
+		state.cached++
+		state.cachedBytes += cachedSize
+		em.emit(downloadProgress(time.Now(), streamedBytes.Load()), state.done == total)
+		state.mu.Unlock()
+	}
+
+	segmentRequest := transport.Request{
+		Referer:        referer,
+		Tries:          5,
+		BlockedTries:   3,
+		RetryForbidden: true,
+		DownloadPool:   true,
+		IdleTimeout:    20 * time.Second,
+		Timeout:        10 * time.Minute,
+	}
+	downloadSegment := func(i int, slot *Slot, preloaded []byte, fromPreloadedCache bool) {
 		seg := segments[i]
 		path := pathOf(i)
 		var cachedSize, savedSize int64
-		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
-			cachedSize = st.Size()
-		} else {
-			var b []byte
-			var fromSharedCache bool
-			if req.ReadCache != nil {
-				if raw, ok := req.ReadCache(seg.URL); ok && len(raw) > 0 {
-					b = raw
-					fromSharedCache = true
-				}
+		if !fromPreloadedCache {
+			if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+				slot.Release(OutcomeNeutral)
+				completeLocalPart(i, st.Size())
+				return
 			}
-			if !fromSharedCache {
-				if req.WaitPriority != nil {
-					if err := req.WaitPriority(dlCtx); err != nil {
-						return
-					}
-				}
-				var attemptBytes atomic.Int64
-				opts := segmentRequest
-				opts.OnBytes = func(n int) {
-					attemptBytes.Add(int64(n))
-					inFlightBytes.Add(int64(n))
-					streamedBytes.Add(int64(n))
-				}
-				var err error
-				b, err = client.Get(dlCtx, seg.URL, opts)
-				inFlightBytes.Add(-attemptBytes.Swap(0))
-				if err != nil {
-					fetchFailed(i, err)
+		}
+		b := preloaded
+		fromSharedCache := fromPreloadedCache
+		if !fromSharedCache && req.ReadCache != nil {
+			if raw, ok := req.ReadCache(seg.URL); ok && len(raw) > 0 {
+				b = raw
+				fromSharedCache = true
+				slot.Release(OutcomeNeutral)
+			}
+		}
+		if !fromSharedCache {
+			var attemptBytes atomic.Int64
+			var streamLimited atomic.Bool
+			opts := segmentRequest
+			opts.OnBytes = func(n int) {
+				attemptBytes.Add(int64(n))
+				inFlightBytes.Add(int64(n))
+				streamedBytes.Add(int64(n))
+			}
+			opts.RateLimiter = func(rctx context.Context, n int) error {
+				streamLimited.Store(true)
+				return limiter(rctx, n)
+			}
+			var err error
+			b, err = client.Get(dlCtx, seg.URL, opts)
+			inFlightBytes.Add(-attemptBytes.Swap(0))
+			if err != nil {
+				if dlCtx.Err() != nil {
 					return
 				}
+				if isThrottleErr(err) {
+					epoch := slot.Release(OutcomeThrottle)
+					fetchFailed(i, err, true, epoch)
+				} else {
+					fetchFailed(i, err, false, 0)
+					slot.Release(OutcomeNeutral)
+				}
+				return
+			}
+			if !streamLimited.Load() {
 				if err := limiter(dlCtx, len(b)); err != nil {
 					fail(err)
 					return
 				}
 			}
-			if seg.Key != nil {
-				key, err := getKey(seg.Key.URI)
-				if err != nil {
-					fetchFailed(i, err)
-					return
-				}
-				iv := seg.Key.IV
-				if len(iv) == 0 {
-					iv = hls.IVFromSeq(seg.Seq)
-				}
-				b, err = hls.DecryptAES128(b, key, iv)
-				if err != nil {
-					fail(err)
-					return
-				}
+		}
+		if seg.Key != nil && len(b) > 0 {
+			// 若运行期密钥未在派发前缓存（极少数边界），必须先释放分片槽位再调 getKey 避免持槽自死锁。
+			if !hasCachedKey(seg.Key.URI) {
+				slot.Release(OutcomeOK)
 			}
-			if dlCtx.Err() != nil {
+			key, keyWaveEpoch, err := getKey(seg.Key.URI)
+			if err != nil {
+				if dlCtx.Err() != nil {
+					return
+				}
+				if isThrottleErr(err) {
+					fetchFailed(i, err, true, keyWaveEpoch)
+				} else {
+					fetchFailed(i, err, false, 0)
+				}
 				return
 			}
-			savedSize = int64(len(b))
-			if savedSize == 0 {
-				_ = os.Remove(path)
-				emptyMu.Lock()
-				emptyHits[i]++
-				hits := emptyHits[i]
-				if hits >= 2 {
-					confirmedEmpty[i] = true
-				}
-				emptyMu.Unlock()
-				if hits < 2 {
-					fetchFailed(i, errors.New("分片为空"))
-					return
-				}
-				failed[i] = false
-				if progressive {
-					close(ready[i])
-				}
-				state.mu.Lock()
-				state.done++
-				em.emit(downloadProgress(time.Now(), streamedBytes.Load()), state.done == total)
-				state.mu.Unlock()
-				return
+			iv := seg.Key.IV
+			if len(iv) == 0 {
+				iv = hls.IVFromSeq(seg.Seq)
 			}
-			if err := writePart(path, b); err != nil {
+			b, err = hls.DecryptAES128(b, key, iv)
+			if err != nil {
 				fail(err)
 				return
 			}
-			if fromSharedCache {
-				cachedSize = savedSize
-				savedSize = 0
-			}
-			consecutiveFails.Store(0)
 		}
+		if dlCtx.Err() != nil {
+			return
+		}
+		savedSize = int64(len(b))
+		if savedSize == 0 {
+			_ = os.Remove(path)
+			emptyMu.Lock()
+			emptyHits[i]++
+			hits := emptyHits[i]
+			if hits >= 2 {
+				confirmedEmpty[i] = true
+			}
+			emptyMu.Unlock()
+			if hits < 2 {
+				fetchFailed(i, errors.New("分片为空"), false, 0)
+				slot.Release(OutcomeNeutral)
+				return
+			}
+			slot.Release(OutcomeOK)
+			failed[i] = false
+			if progressive {
+				close(ready[i])
+			}
+			state.mu.Lock()
+			state.done++
+			em.emit(downloadProgress(time.Now(), streamedBytes.Load()), state.done == total)
+			state.mu.Unlock()
+			return
+		}
+		if err := writePart(path, b); err != nil {
+			fail(err)
+			return
+		}
+		if fromSharedCache {
+			cachedSize = savedSize
+			savedSize = 0
+		} else {
+			resetFailureStreaks()
+		}
+		// 写盘完成后释放槽位，确保慢盘场景下内存驻留分片数受全局并发上限背压约束。
+		slot.Release(OutcomeOK)
 		failed[i] = false
 		if progressive {
 			close(ready[i])
@@ -665,30 +857,49 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		em.emit(downloadProgress(time.Now(), streamedBytes.Load()), state.done == total)
 		state.mu.Unlock()
 	}
-	runPass := func(indices []int, jobs int) {
-		var mu sync.Mutex
-		nextSeq := 0
-		nextIndex := func() (int, bool) {
-			mu.Lock()
-			defer mu.Unlock()
-			if nextSeq >= len(indices) {
-				return 0, false
-			}
-			i := indices[nextSeq]
-			nextSeq++
-			return i, true
-		}
+	runPass := func(indices []int, localCap int) {
 		var wg sync.WaitGroup
-		for range min(jobs, len(indices)) {
-			wg.Go(func() {
-				for dlCtx.Err() == nil {
-					i, ok := nextIndex()
-					if !ok {
-						return
-					}
-					downloadSegment(i)
+		for _, i := range indices {
+			if dlCtx.Err() != nil {
+				break
+			}
+			seg := segments[i]
+			path := pathOf(i)
+			if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+				completeLocalPart(i, st.Size())
+				continue
+			}
+			if req.ReadCache != nil {
+				if raw, ok := req.ReadCache(seg.URL); ok && len(raw) > 0 {
+					downloadSegment(i, nil, raw, true)
+					continue
 				}
-			})
+			}
+			// 加密分片先确保 AES key 已就绪，再申请分片槽位下载分片体：
+			// 防止密钥慢/限流时把大量未解密分片堆积在内存中导致 OOM 或整片重下。
+			if seg.Key != nil && !hasCachedKey(seg.Key.URI) {
+				if _, keyWaveEpoch, err := getKey(seg.Key.URI); err != nil {
+					if dlCtx.Err() != nil {
+						break
+					}
+					if isThrottleErr(err) {
+						fetchFailed(i, err, true, keyWaveEpoch)
+					} else {
+						fetchFailed(i, err, false, 0)
+					}
+					continue
+				}
+			}
+			slot, err := acquireWithPriority(urltool.HostOf(seg.URL), localCap)
+			if err != nil {
+				break
+			}
+			wg.Add(1)
+			go func(idx int, sl *Slot) {
+				defer wg.Done()
+				defer sl.Release(OutcomeNeutral)
+				downloadSegment(idx, sl, nil, false)
+			}(i, slot)
 		}
 		wg.Wait()
 	}
@@ -716,7 +927,13 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 			}
 		})
 	}
-	runPass(initialPending, req.Jobs)
+	mainCap := req.Jobs
+	retryCap := min(req.Jobs, 4)
+	if sharedSched {
+		mainCap = 0
+		retryCap = 4
+	}
+	runPass(initialPending, mainCap)
 	pending := initialPending[:0]
 	for i, retry := range failed {
 		if retry {
@@ -736,7 +953,7 @@ func Run(ctx context.Context, client Client, m resolve.Media, req Request, onPro
 		progress.Message = fmt.Sprintf("补下重试 %d 个分片（第 %d 轮）", len(pending), round)
 		em.emit(progress, true)
 		state.mu.Unlock()
-		runPass(pending, min(req.Jobs, 4))
+		runPass(pending, retryCap)
 		pending = slices.DeleteFunc(pending, func(i int) bool { return !failed[i] })
 	}
 	close(tickerDone)
@@ -1416,4 +1633,20 @@ func safeName(s string) string {
 		s = s[:120]
 	}
 	return s
+}
+
+// isThrottleErr 判断分片/密钥拉取错误是否属于源站风控限流或超时类抖动，
+// 这类错误应触发 Host 级 AIMD 降并发与共享冷却，而非被多并发瞬间打穿熔断器。
+func isThrottleErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	code := apperr.CodeOf(err)
+	if code == apperr.CodeBlocked || code == transport.CodeTimeout {
+		return true
+	}
+	if transport.IsTimeout(err) {
+		return true
+	}
+	return errChainContains(err, "HTTP 403", "HTTP 429", "HTTP 503")
 }

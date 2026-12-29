@@ -2131,3 +2131,61 @@ func TestUpdateSettingsProtectsCacheDirAndClearPreservesDotfiles(t *testing.T) {
 		t.Fatalf("expected outside target preserved, err=%v", err)
 	}
 }
+
+func TestUpdateSettingsHotReloadsDownloadSchedulerLimit(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Download.Jobs = 12
+	a := New(Options{StateDir: dir, Config: cfg})
+	defer a.Close()
+
+	if got := a.dlScheduler.Limit(); got != 12 {
+		t.Fatalf("initial scheduler limit = %d, want 12", got)
+	}
+
+	dl := cfg.Download
+	dl.Jobs = 6
+	if _, err := a.UpdateSettings(context.Background(), SettingsPatch{Download: &dl}); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	if got := a.dlScheduler.Limit(); got != 6 {
+		t.Fatalf("updated scheduler limit = %d, want 6", got)
+	}
+}
+
+func TestRestoreBackupHotReloadsSchedulerLimit(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfg := config.Default()
+	cfg.Download.Jobs = 10
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	client, err := transport.New(2 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(Options{StateDir: dir, ConfigPath: cfgPath, Config: cfg, Client: client})
+	defer a.Close()
+
+	blob, err := a.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup: %v", err)
+	}
+
+	dl := cfg.Download
+	dl.Jobs = 4
+	if _, err := a.UpdateSettings(context.Background(), SettingsPatch{Download: &dl}); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	if got := a.dlScheduler.Limit(); got != 4 {
+		t.Fatalf("scheduler limit before restore = %d, want 4", got)
+	}
+
+	if _, err := a.RestoreBackupBytes(context.Background(), blob); err != nil {
+		t.Fatalf("RestoreBackupBytes: %v", err)
+	}
+	if got := a.dlScheduler.Limit(); got != 10 {
+		t.Fatalf("scheduler limit after restore = %d, want 10", got)
+	}
+}
