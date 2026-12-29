@@ -73,6 +73,7 @@ type App struct {
 	probeSem       chan struct{}
 	creations      taskCreations
 	playback       *playbackGate
+	dlScheduler    *download.Scheduler
 	previewCacheMu sync.Mutex
 	previewCache   *diskCache
 	coverCache     *diskCache
@@ -110,6 +111,7 @@ func New(opts Options) *App {
 		snapshots:     newResolveSnapshotStore(),
 		probeSem:      make(chan struct{}, maxConcurrentProbes),
 		playback:      newPlaybackGate(defaultPlaybackGrace),
+		dlScheduler:   download.NewScheduler(cp.Download.Jobs),
 		previewCache:  newDiskCache(maxPreviewCacheTotalBytes),
 		coverCache:    newDiskCache(maxCoverCacheTotalBytes),
 		hlsCache:      newDiskCache(int64(cp.Cache.HLSMaxGB) << 30),
@@ -195,6 +197,7 @@ func (a *App) Close() {
 		cancel()
 	}
 	a.playback.Close()
+	a.dlScheduler.Close()
 	a.bgWG.Wait()
 
 	a.previewCacheMu.Lock()
@@ -268,6 +271,14 @@ func (a *App) OutDirAbs() string {
 	return cfg.OutDirAbs()
 }
 
+// IsPlaybackActive 非阻塞返回当前是否处于在线播放高优先级窗口。
+func (a *App) IsPlaybackActive() bool {
+	if a == nil || a.playback == nil {
+		return false
+	}
+	return a.playback.Active()
+}
+
 // WaitPlaybackPriority 在在线播放拉片活跃期间阻塞后台下载，保证播放网络绝对优先。
 func (a *App) WaitPlaybackPriority(ctx context.Context) error {
 	if a == nil || a.playback == nil {
@@ -276,14 +287,16 @@ func (a *App) WaitPlaybackPriority(ctx context.Context) error {
 	return a.playback.Wait(ctx)
 }
 
-// TaskRunner 返回使用当前 App 配置的 Sink、播放优先级闸门与 HLS 共享缓存的下载执行器。
+// TaskRunner 返回使用当前 App 配置的 Sink、全局分片并发池、播放优先级闸门与 HLS 共享缓存的下载执行器。
 func (a *App) TaskRunner() task.Runner {
 	return TaskRunnerWithOptions(a.opts.Client, a.opts.Tasks, a.OutDirAbs, TaskRunnerOptions{
-		Sink:          a.opts.Sink,
-		WaitPriority:  a.WaitPlaybackPriority,
-		ReadCache:     a.ReadHLSCache,
-		OnLayoutReady: a.SetActivePartsLayout,
-		OnLayoutDone:  a.ClearActivePartsLayout,
+		Sink:             a.opts.Sink,
+		Scheduler:        a.dlScheduler,
+		WaitPriority:     a.WaitPlaybackPriority,
+		IsPriorityActive: a.IsPlaybackActive,
+		ReadCache:        a.ReadHLSCache,
+		OnLayoutReady:    a.SetActivePartsLayout,
+		OnLayoutDone:     a.ClearActivePartsLayout,
 	})
 }
 
@@ -443,6 +456,9 @@ func (a *App) UpdateSettings(ctx context.Context, patch SettingsPatch) (Bootstra
 	}
 	if a.opts.Client != nil {
 		a.opts.Client.SetRateLimit(next.Download.SpeedLimitBytesPerSec())
+	}
+	if a.dlScheduler != nil {
+		a.dlScheduler.SetLimit(next.Download.Jobs)
 	}
 	if next.Cache.PageTTLMinutes <= 0 {
 		a.pages.Clear()

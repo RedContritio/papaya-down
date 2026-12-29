@@ -345,8 +345,8 @@ func serve(args []string, pauseOnWindows bool) {
 		}(srv)
 	}
 	shutWG.Wait()
-	core.Close()
 	tasks.Stop()
+	core.Close()
 	fmt.Println("已退出")
 }
 

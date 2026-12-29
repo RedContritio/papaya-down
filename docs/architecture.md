@@ -148,7 +148,7 @@ web/                   Vue 3 + Vant 4 + Artplayer + hls.js 前端与宿主适配
 - `paused`（`bool`）：以 `paused`（`auto_resume: false`）状态入队，不立即开始下载。
 - `referer`（`string`）：直链批量添加时覆写默认 Referer（需合法 `http(s)` URL）。
 - `check_disk`（`*bool`，默认 `true`）：建任务前是否检查磁盘下载目录已有成品以防重复下载。
-- 任务级覆盖项：`quality`、`jobs`（1..64）、`limit`、`metadata`、`nfo`、`remux`、`transcode`、`keep_parts`。
+- 任务级覆盖项：`quality`、`jobs`（1..64；独立调用生效，服务端运行时由全局 `download.jobs` 统一调度）、`limit`、`metadata`、`nfo`、`remux`、`transcode`、`keep_parts`。
 
 ### 4.6 在线媒体代理与缓存
 

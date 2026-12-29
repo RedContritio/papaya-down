@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/redcontritio/papaya-down/internal/apperr"
 	"github.com/redcontritio/papaya-down/internal/hls"
 	"github.com/redcontritio/papaya-down/internal/transport"
 )
@@ -215,7 +216,15 @@ func playlistDuration(pl hls.Playlist) float64 {
 }
 
 func resolveVariantPlaylist(ctx context.Context, client Client, master, referer, quality string, strict bool) (hls.Variant, hls.Playlist, error) {
-	req := transport.Request{URL: master, Referer: referer, Tries: 4, IdleTimeout: 20 * time.Second, Timeout: 2 * time.Minute}
+	req := transport.Request{
+		URL:            master,
+		Referer:        referer,
+		Tries:          4,
+		BlockedTries:   3,
+		RetryForbidden: true,
+		IdleTimeout:    20 * time.Second,
+		Timeout:        2 * time.Minute,
+	}
 	txt, finalURL, err := fetchText(ctx, client, req)
 	if err != nil {
 		return hls.Variant{}, hls.Playlist{}, fmt.Errorf("获取清晰度失败: %w", err)
@@ -314,7 +323,10 @@ func resolveVariantPlaylist(ctx context.Context, client Client, master, referer,
 	}
 	if strict && want != "" && !strings.EqualFold(want, "auto") {
 		if firstErr != nil {
-			return hls.Variant{}, hls.Playlist{}, fmt.Errorf("指定的清晰度 %s 不可用: %w", quality, firstErr)
+			if isPlaylistMissingErr(firstErr) {
+				return hls.Variant{}, hls.Playlist{}, fmt.Errorf("指定的清晰度 %s 不可用: %w", quality, firstErr)
+			}
+			return hls.Variant{}, hls.Playlist{}, fmt.Errorf("获取 %s 播放列表失败: %w", quality, firstErr)
 		}
 		return hls.Variant{}, hls.Playlist{}, fmt.Errorf("指定的清晰度 %s 不可用", quality)
 	}
@@ -325,6 +337,39 @@ func resolveVariantPlaylist(ctx context.Context, client Client, master, referer,
 		return hls.Variant{}, hls.Playlist{}, fmt.Errorf("播放列表没有分片")
 	}
 	return hls.Variant{}, hls.Playlist{}, fmt.Errorf("没有可用的清晰度")
+}
+
+// isPlaylistMissingErr 判断子播放列表拉取失败是否明确源于源站无该清晰度（如 HTTP 404/410），
+// 而非网络超时、连接中断或风控限流。
+func isPlaylistMissingErr(err error) bool {
+	if err == nil || apperr.CodeOf(err) != apperr.CodeHTTPStatus {
+		return false
+	}
+	return errChainContains(err, "HTTP 404", "HTTP 410")
+}
+
+func errChainContains(err error, subs ...string) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, sub := range subs {
+		if strings.Contains(msg, sub) {
+			return true
+		}
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			if errChainContains(child, subs...) {
+				return true
+			}
+		}
+		return false
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		return errChainContains(single.Unwrap(), subs...)
+	}
+	return false
 }
 
 type tailBuffer struct {

@@ -569,11 +569,13 @@ var diskFreeBytes = platform.FreeBytes
 
 // TaskRunnerOptions 配置下载执行器的可选扩展能力。
 type TaskRunnerOptions struct {
-	Sink          storage.Sink
-	WaitPriority  func(ctx context.Context) error
-	ReadCache     func(segURL string) ([]byte, bool)
-	OnLayoutReady func(taskID string, layout *download.PartsLayout)
-	OnLayoutDone  func(taskID string)
+	Sink             storage.Sink
+	Scheduler        *download.Scheduler
+	WaitPriority     func(ctx context.Context) error
+	IsPriorityActive func() bool
+	ReadCache        func(segURL string) ([]byte, bool)
+	OnLayoutReady    func(taskID string, layout *download.PartsLayout)
+	OnLayoutDone     func(taskID string)
 }
 
 // TaskRunner 将 task.Manager 与 download.Run 连接起来（默认使用 storage.LocalSink）。
@@ -633,7 +635,9 @@ func TaskRunnerWithOptions(client *transport.Client, mgr *task.Manager, outdir f
 			PartsKey:      t.PartsKey,
 			OutputKey:     t.ID,
 			TargetOut:     targetOut,
-			WaitPriority:  opts.WaitPriority,
+			Scheduler:        opts.Scheduler,
+			WaitPriority:     opts.WaitPriority,
+			IsPriorityActive: opts.IsPriorityActive,
 			ReadCache:     opts.ReadCache,
 			OnLayoutReady: func(layout *download.PartsLayout) {
 				if opts.OnLayoutReady != nil {
